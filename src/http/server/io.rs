@@ -1,12 +1,47 @@
 //! Buffered, vectored, and error response serialization helpers for TCP connections.
 
-use std::io::IoSlice;
+use std::future::poll_fn;
+use std::io::{ErrorKind, IoSlice};
+use std::pin::Pin;
+use std::task::Poll;
 
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::http::{Response, Status};
 
 pub(super) const HTTP_100_CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+
+/// Writes `buf` completely and flushes in the same `poll_fn` without an extra `.await` state
+/// transition on streams like `TcpStream` where `poll_flush` completes synchronously.
+pub(super) async fn write_all_and_flush<S: AsyncWrite + Unpin>(
+    socket: &mut S,
+    mut buf: &[u8],
+) -> bool {
+    let mut flushing = false;
+    poll_fn(|cx| {
+        loop {
+            if !flushing {
+                while !buf.is_empty() {
+                    match Pin::new(&mut *socket).poll_write(cx, buf) {
+                        Poll::Ready(Ok(0)) => return Poll::Ready(false),
+                        Poll::Ready(Ok(n)) => buf = &buf[n..],
+                        Poll::Ready(Err(err)) if err.kind() == ErrorKind::Interrupted => continue,
+                        Poll::Ready(Err(_)) => return Poll::Ready(false),
+                        Poll::Pending => return Poll::Pending,
+                    }
+                }
+                flushing = true;
+            }
+            match Pin::new(&mut *socket).poll_flush(cx) {
+                Poll::Ready(Ok(())) => return Poll::Ready(true),
+                Poll::Ready(Err(err)) if err.kind() == ErrorKind::Interrupted => continue,
+                Poll::Ready(Err(_)) => return Poll::Ready(false),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    })
+    .await
+}
 
 pub(super) async fn flush_response_buffer<S: AsyncWrite + Unpin>(
     socket: &mut S,
@@ -18,7 +53,7 @@ pub(super) async fn flush_response_buffer<S: AsyncWrite + Unpin>(
         return true;
     }
     *len = 0;
-    socket.write_all(&buf[..n]).await.is_ok() && socket.flush().await.is_ok()
+    write_all_and_flush(socket, &buf[..n]).await
 }
 
 pub(super) async fn write_error_and_close<S: AsyncWrite + Unpin>(
@@ -35,8 +70,7 @@ pub(super) async fn write_error_and_close<S: AsyncWrite + Unpin>(
 
     let mut frame = [0u8; 256];
     if let Some(len) = Response::write_error_to_slice(status, allow, &mut frame) {
-        let _ = socket.write_all(&frame[..len]).await;
-        let _ = socket.flush().await;
+        let _ = write_all_and_flush(socket, &frame[..len]).await;
     }
     let _ = socket.shutdown().await;
 }
@@ -61,13 +95,8 @@ async fn write_all_vectored_pair<S: AsyncWrite + Unpin>(
             Err(_) => return false,
         }
     }
-    if !head.is_empty() && socket.write_all(head).await.is_err() {
-        return false;
-    }
-    if !body.is_empty() && socket.write_all(body).await.is_err() {
-        return false;
-    }
-    socket.flush().await.is_ok()
+    let rem = if !head.is_empty() { head } else { body };
+    write_all_and_flush(socket, rem).await
 }
 
 pub(super) async fn write_response_buffered<S: AsyncWrite + Unpin>(
@@ -103,11 +132,7 @@ pub(super) async fn write_response_buffered<S: AsyncWrite + Unpin>(
         }
         return write_all_vectored_pair(socket, &response_buffer[..head_len], &response.body).await;
     }
-    socket
-        .write_all(&response.to_bytes_for(is_head))
-        .await
-        .is_ok()
-        && socket.flush().await.is_ok()
+    write_all_and_flush(socket, &response.to_bytes_for(is_head)).await
 }
 
 pub(super) fn inspect_connection_tokens<'a>(values: impl Iterator<Item = &'a str>) -> (bool, bool) {
