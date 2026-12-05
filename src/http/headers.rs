@@ -1,21 +1,37 @@
 use std::borrow::Cow;
 
+const FLAG_CONNECTION: u8 = 1 << 0;
+const FLAG_CONTENT_LENGTH: u8 = 1 << 1;
+const FLAG_DATE: u8 = 1 << 2;
+const FLAG_TRANSFER_ENCODING: u8 = 1 << 3;
+const FLAG_NEEDS_WIRE_VALIDATION: u8 = 1 << 4;
+
 /// A lightweight, low-allocation case-insensitive HTTP header map.
 ///
 /// Header field names are case-insensitive according to RFC 9110 (Section 5.1).
 /// Backed by a flat `Vec` whose keys and values can be borrowed (`Cow::Borrowed`)
 /// or owned (`Cow::Owned`), avoiding unnecessary heap allocations on parse and lookup.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct Headers {
     // Stores (original_key, value)
     entries: Vec<(Cow<'static, str>, Cow<'static, str>)>,
+    flags: u8,
 }
+
+impl PartialEq for Headers {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl Eq for Headers {}
 
 impl Headers {
     /// Create a new, empty `Headers`.
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
+            flags: 0,
         }
     }
 
@@ -23,17 +39,21 @@ impl Headers {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             entries: Vec::with_capacity(capacity),
+            flags: 0,
         }
     }
 
-    /// Create a `Headers` with a single initial entry, avoiding over-allocation and
+    /// Create a `Headers` with a single initial trusted entry, avoiding over-allocation and
     /// duplicate-key scanning when constructing standard responses.
     pub(crate) fn with_single(
         key: impl Into<Cow<'static, str>>,
         value: impl Into<Cow<'static, str>>,
     ) -> Self {
+        let key = key.into();
+        let flags = header_special_flag(&key);
         Self {
-            entries: vec![(key.into(), value.into())],
+            entries: vec![(key, value.into())],
+            flags,
         }
     }
 
@@ -47,8 +67,28 @@ impl Headers {
         key: impl Into<Cow<'static, str>>,
         value: impl Into<Cow<'static, str>>,
     ) {
+        self.insert_with_flags(key, value, FLAG_NEEDS_WIRE_VALIDATION);
+    }
+
+    /// Insert a framework-originated header known to be syntactically valid without marking
+    /// `Headers` for wire token/CRLF re-validation.
+    pub(crate) fn insert_trusted(
+        &mut self,
+        key: impl Into<Cow<'static, str>>,
+        value: impl Into<Cow<'static, str>>,
+    ) {
+        self.insert_with_flags(key, value, 0);
+    }
+
+    fn insert_with_flags(
+        &mut self,
+        key: impl Into<Cow<'static, str>>,
+        value: impl Into<Cow<'static, str>>,
+        validation_flag: u8,
+    ) {
         let key = key.into();
         let value = value.into();
+        self.flags |= validation_flag | header_special_flag(&key);
 
         if is_single_value_header(&key)
             && let Some(entry) = self
@@ -64,10 +104,53 @@ impl Headers {
         self.entries.push((key, value));
     }
 
-    /// Push a header pair directly without duplicate scanning.
+    /// Update `Content-Type` in place using a trusted static media type literal without triggering
+    /// wire header re-validation.
+    #[inline]
+    pub(crate) fn set_trusted_content_type(&mut self, value: &'static str) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        {
+            entry.1 = Cow::Borrowed(value);
+            return;
+        }
+        self.entries
+            .push((Cow::Borrowed("Content-Type"), Cow::Borrowed(value)));
+    }
+
+    /// Push a validated wire header pair directly without duplicate scanning or setting
+    /// wire-validation flags.
     #[inline]
     pub(crate) fn push_direct(&mut self, key: Cow<'static, str>, value: Cow<'static, str>) {
+        self.flags |= header_special_flag(&key);
         self.entries.push((key, value));
+    }
+
+    #[inline]
+    pub(crate) fn has_connection(&self) -> bool {
+        (self.flags & FLAG_CONNECTION) != 0
+    }
+
+    #[inline]
+    pub(crate) fn has_content_length(&self) -> bool {
+        (self.flags & FLAG_CONTENT_LENGTH) != 0
+    }
+
+    #[inline]
+    pub(crate) fn has_date(&self) -> bool {
+        (self.flags & FLAG_DATE) != 0
+    }
+
+    #[inline]
+    pub(crate) fn has_transfer_encoding(&self) -> bool {
+        (self.flags & FLAG_TRANSFER_ENCODING) != 0
+    }
+
+    #[inline]
+    pub(crate) fn needs_wire_validation(&self) -> bool {
+        (self.flags & FLAG_NEEDS_WIRE_VALIDATION) != 0
     }
 
     /// Returns a unique non-zero bitmask for singleton headers, or `0` for multi-value headers.
@@ -79,7 +162,9 @@ impl Headers {
     /// Replace all existing entries for `key` (case-insensitive) with a single `(key, value)` entry
     /// while preserving `key`'s exact casing.
     pub fn set(&mut self, key: impl Into<Cow<'static, str>>, value: impl Into<Cow<'static, str>>) {
-        let mut replacement = Some((key.into(), value.into()));
+        let key = key.into();
+        self.flags |= FLAG_NEEDS_WIRE_VALIDATION | header_special_flag(&key);
+        let mut replacement = Some((key, value.into()));
         let mut match_idx = 0usize;
         let mut write = 0usize;
         for read in 0..self.entries.len() {
@@ -152,6 +237,9 @@ impl Headers {
             }
         }
         self.entries.truncate(write);
+        if removed.is_some() {
+            self.flags &= !header_special_flag(key);
+        }
         removed
     }
 
@@ -335,6 +423,17 @@ pub(crate) fn singleton_header_bit(name: &str) -> u32 {
                 0
             }
         }
+        _ => 0,
+    }
+}
+
+#[inline]
+fn header_special_flag(name: &str) -> u8 {
+    match name.len() {
+        4 if name.eq_ignore_ascii_case("date") => FLAG_DATE,
+        10 if name.eq_ignore_ascii_case("connection") => FLAG_CONNECTION,
+        14 if name.eq_ignore_ascii_case("content-length") => FLAG_CONTENT_LENGTH,
+        17 if name.eq_ignore_ascii_case("transfer-encoding") => FLAG_TRANSFER_ENCODING,
         _ => 0,
     }
 }
