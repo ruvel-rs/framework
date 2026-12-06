@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.19.2](https://github.com/ruvel-rs/framework/compare/ruvel-v0.19.1...ruvel-v0.19.2) (2026-12-06)
+
+
+### Performance Improvements
+
+* **http:** add header bitflags to skip redundant response validation and scans ([7711556](https://github.com/ruvel-rs/framework/commit/77115567fb8a2cad1eb3b1ea9ba8aa91ce8a596e))
+* **http:** optimize server accept loop, idle timeout path, and write-flush I/O ([f85b6d1](https://github.com/ruvel-rs/framework/commit/f85b6d196c88a359bee78e001e8f2f4687489478))
+* **server:** raise TCP listen backlog via TcpSocket and RV_LISTEN_BACKLOG ([8467dcf](https://github.com/ruvel-rs/framework/commit/8467dcfba0ddbafa74551515cf0c581c758f7f4d))
+
 ## [0.19.1](https://github.com/Stephan-MC/ruvel/compare/ruvel-v0.19.0...ruvel-v0.19.1) (2026-12-01)
 
 
