@@ -27,6 +27,8 @@ pub struct Application {
     tcp_no_delay: bool,
     /// Idle timeout for keep-alive connections (`Duration::ZERO` disables it).
     keep_alive_timeout: Duration,
+    #[cfg(feature = "tls")]
+    tls_config: Option<crate::http::TlsConfig>,
 }
 
 impl Default for Application {
@@ -45,6 +47,8 @@ impl Application {
             booted: false,
             tcp_no_delay: true,
             keep_alive_timeout: Duration::from_secs(KEEP_ALIVE_TIMEOUT_SECS as u64),
+            #[cfg(feature = "tls")]
+            tls_config: None,
         };
 
         app.register_base_bindings();
@@ -132,6 +136,22 @@ impl Application {
         self
     }
 
+    #[cfg(feature = "tls")]
+    /// Configure native TLS for the application server.
+    pub fn set_tls_config(&mut self, config: crate::http::TlsConfig) -> &mut Self {
+        self.tls_config = Some(config);
+        self
+    }
+
+    #[cfg(feature = "tls")]
+    /// Update the TLS handshake timeout on an already-configured [`crate::http::TlsConfig`] (`Duration::ZERO` disables).
+    pub fn set_tls_handshake_timeout(&mut self, timeout: Duration) -> &mut Self {
+        if let Some(ref mut tls) = self.tls_config {
+            tls.set_handshake_timeout(timeout);
+        }
+        self
+    }
+
     /// Boot the application's service providers.
     /// This loops through all registered providers and calls their `boot` methods.
     pub fn boot(&mut self) {
@@ -173,7 +193,15 @@ impl Application {
     async fn listen(self, host: String, port: u16) -> Result<(), Box<dyn Error>> {
         let addr = format!("{}:{}", host, port);
         let listener = bind_tcp_listener(&addr, LISTEN_BACKLOG).await?;
-        println!("🚀 Ruvel native server running on http://{}", addr);
+        #[cfg(feature = "tls")]
+        let scheme = if self.tls_config.is_some() {
+            "https"
+        } else {
+            "http"
+        };
+        #[cfg(not(feature = "tls"))]
+        let scheme = "http";
+        println!("🚀 Ruvel native server running on {}://{}", scheme, addr);
 
         self.serve(listener).await
     }
@@ -187,9 +215,10 @@ impl Application {
             Err(e) => panic!("Failed to resolve Kernel from container: {}", e),
         };
 
-        Server::new(kernel, self.tcp_no_delay, self.keep_alive_timeout)
-            .serve(listener)
-            .await
+        let server = Server::new(kernel, self.tcp_no_delay, self.keep_alive_timeout);
+        #[cfg(feature = "tls")]
+        let server = server.with_tls(self.tls_config);
+        server.serve(listener).await
     }
 }
 

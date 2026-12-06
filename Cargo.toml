@@ -9,6 +9,10 @@ readme = "README.md"
 license = "MIT OR Apache-2.0"
 
 
+[features]
+default = []
+tls = ["dep:tokio-rustls", "dep:rustls-pki-types"]
+
 [dependencies]
 arc-swap = "1.9.3"
 tokio = { version = "1.54.1", features = ["net", "io-util", "rt", "time"] }
@@ -20,6 +24,8 @@ sqlx = { version = "0.8", default-features = false, features = [
   "mysql",
 ] }
 regex = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"], optional = true }
+rustls-pki-types = { version = "1.10", default-features = false, features = ["std"], optional = true }
 
 [lints.rust]
 async_fn_in_trait = "allow"

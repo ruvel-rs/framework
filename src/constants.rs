@@ -130,3 +130,15 @@ pub const KEEP_ALIVE_TIMEOUT_SECS: usize = match option_env!("RV_KEEP_ALIVE_TIME
     },
     None => RV_KEEP_ALIVE_TIMEOUT_SECS,
 };
+
+const RV_TLS_HANDSHAKE_TIMEOUT_SECS: usize = 10;
+/// Timeout in seconds for completing a TLS handshake before closing the socket (`0` disables).
+///
+/// Configured at compile time via `RV_TLS_HANDSHAKE_TIMEOUT_SECS` (fallback: `10`).
+pub const TLS_HANDSHAKE_TIMEOUT_SECS: usize = match option_env!("RV_TLS_HANDSHAKE_TIMEOUT_SECS") {
+    Some(val) => match usize::from_str_radix(val, 10) {
+        Ok(v) => v,
+        Err(_) => RV_TLS_HANDSHAKE_TIMEOUT_SECS,
+    },
+    None => RV_TLS_HANDSHAKE_TIMEOUT_SECS,
+};
