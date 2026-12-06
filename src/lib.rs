@@ -3,6 +3,7 @@ pub mod console;
 pub mod constants;
 pub mod container;
 pub mod contracts;
+#[cfg(feature = "db")]
 pub mod database;
 pub mod events;
 pub mod foundation;

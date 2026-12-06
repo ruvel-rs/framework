@@ -1,10 +1,11 @@
-use serde::de::DeserializeOwned;
-use serde::Serialize;
+#[cfg(any(feature = "db-sqlite", feature = "db-mysql"))]
 use crate::database::connection::DatabaseConnection;
-use crate::database::error::{DatabaseError, ModelNotFoundException};
 use crate::database::database_manager::DB;
+use crate::database::error::{DatabaseError, ModelNotFoundException};
 use crate::database::query::{QueryBuilder, QueryValue};
 use crate::http::{Responsable, Response, Status};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 #[allow(async_fn_in_trait)]
 pub trait Model: Serialize + DeserializeOwned + Send + Sync + Unpin + 'static {
@@ -22,7 +23,11 @@ pub trait Model: Serialize + DeserializeOwned + Send + Sync + Unpin + 'static {
     where
         Self: Sized,
     {
-        QueryBuilder::new(Self::table(), Self::primary_key(), Self::connection().map(|s| s.to_string()))
+        QueryBuilder::new(
+            Self::table(),
+            Self::primary_key(),
+            Self::connection().map(|s| s.to_string()),
+        )
     }
 
     async fn all() -> Result<Vec<Self>, DatabaseError>
@@ -36,7 +41,10 @@ pub trait Model: Serialize + DeserializeOwned + Send + Sync + Unpin + 'static {
     where
         Self: Sized,
     {
-        Self::query().where_eq(Self::primary_key(), id).first().await
+        Self::query()
+            .where_eq(Self::primary_key(), id)
+            .first()
+            .await
     }
 
     async fn find_or_fail(id: impl Into<QueryValue> + Send) -> Result<Self, DatabaseError>
@@ -60,10 +68,7 @@ pub trait Model: Serialize + DeserializeOwned + Send + Sync + Unpin + 'static {
         Self::query().where_clause(column, operator, value)
     }
 
-    fn where_eq(
-        column: impl Into<String>,
-        value: impl Into<QueryValue>,
-    ) -> QueryBuilder<Self>
+    fn where_eq(column: impl Into<String>, value: impl Into<QueryValue>) -> QueryBuilder<Self>
     where
         Self: Sized,
     {
@@ -82,73 +87,87 @@ pub trait Model: Serialize + DeserializeOwned + Send + Sync + Unpin + 'static {
         Self: Sized,
     {
         let conn = DB::connection(Self::connection())?;
-        let table = Self::table();
-        let value = serde_json::to_value(&model)?;
-        let obj = value.as_object().ok_or_else(|| {
-            DatabaseError::Configuration("Model serialization must result in a JSON object".into())
-        })?;
 
-        let mut columns = Vec::new();
-        let mut placeholders = Vec::new();
-        let mut values = Vec::new();
-
-        for (k, v) in obj {
-            // If primary key is null or missing, let DB auto-increment
-            if k == Self::primary_key() && v.is_null() {
-                continue;
-            }
-            columns.push(k.clone());
-            placeholders.push("?");
-            values.push(QueryValue::from_value(v));
+        #[cfg(not(any(feature = "db-sqlite", feature = "db-mysql")))]
+        {
+            let _ = model;
+            match conn {}
         }
 
-        let sql = format!(
-            "INSERT INTO {} ({}) VALUES ({})",
-            table,
-            columns.join(", "),
-            placeholders.join(", ")
-        );
+        #[cfg(any(feature = "db-sqlite", feature = "db-mysql"))]
+        {
+            let table = Self::table();
+            let value = serde_json::to_value(&model)?;
+            let obj = value.as_object().ok_or_else(|| {
+                DatabaseError::Configuration(
+                    "Model serialization must result in a JSON object".into(),
+                )
+            })?;
 
-        match conn {
-            DatabaseConnection::Sqlite(pool) => {
-                let mut q = sqlx::query(&sql);
-                for v in values {
-                    q = match v {
-                        QueryValue::Null => q.bind(None::<String>),
-                        QueryValue::Int(i) => q.bind(i),
-                        QueryValue::Float(f) => q.bind(f),
-                        QueryValue::String(s) => q.bind(s),
-                        QueryValue::Bool(b) => q.bind(b),
-                    };
+            let mut columns = Vec::new();
+            let mut placeholders = Vec::new();
+            let mut values = Vec::new();
+
+            for (k, v) in obj {
+                // If primary key is null or missing, let DB auto-increment
+                if k == Self::primary_key() && v.is_null() {
+                    continue;
                 }
-                let res = q.execute(&pool).await?;
-                let last_id = res.last_insert_rowid();
+                columns.push(k.clone());
+                placeholders.push("?");
+                values.push(QueryValue::from_value(v));
+            }
 
-                if let Some(created) = Self::find(last_id).await? {
-                    return Ok(created);
+            let sql = format!(
+                "INSERT INTO {} ({}) VALUES ({})",
+                table,
+                columns.join(", "),
+                placeholders.join(", ")
+            );
+
+            match conn {
+                #[cfg(feature = "db-sqlite")]
+                DatabaseConnection::Sqlite(pool) => {
+                    let mut q = sqlx::query(&sql);
+                    for v in values {
+                        q = match v {
+                            QueryValue::Null => q.bind(None::<String>),
+                            QueryValue::Int(i) => q.bind(i),
+                            QueryValue::Float(f) => q.bind(f),
+                            QueryValue::String(s) => q.bind(s),
+                            QueryValue::Bool(b) => q.bind(b),
+                        };
+                    }
+                    let res = q.execute(&pool).await?;
+                    let last_id = res.last_insert_rowid();
+
+                    if let Some(created) = Self::find(last_id).await? {
+                        return Ok(created);
+                    }
+                }
+                #[cfg(feature = "db-mysql")]
+                DatabaseConnection::MySql(pool) => {
+                    let mut q = sqlx::query(&sql);
+                    for v in values {
+                        q = match v {
+                            QueryValue::Null => q.bind(None::<String>),
+                            QueryValue::Int(i) => q.bind(i),
+                            QueryValue::Float(f) => q.bind(f),
+                            QueryValue::String(s) => q.bind(s),
+                            QueryValue::Bool(b) => q.bind(b),
+                        };
+                    }
+                    let res = q.execute(&pool).await?;
+                    let last_id = res.last_insert_id();
+
+                    if let Some(created) = Self::find(last_id as i64).await? {
+                        return Ok(created);
+                    }
                 }
             }
-            DatabaseConnection::MySql(pool) => {
-                let mut q = sqlx::query(&sql);
-                for v in values {
-                    q = match v {
-                        QueryValue::Null => q.bind(None::<String>),
-                        QueryValue::Int(i) => q.bind(i),
-                        QueryValue::Float(f) => q.bind(f),
-                        QueryValue::String(s) => q.bind(s),
-                        QueryValue::Bool(b) => q.bind(b),
-                    };
-                }
-                let res = q.execute(&pool).await?;
-                let last_id = res.last_insert_id();
 
-                if let Some(created) = Self::find(last_id as i64).await? {
-                    return Ok(created);
-                }
-            }
+            Ok(model)
         }
-
-        Ok(model)
     }
 
     async fn save(&self) -> Result<Self, DatabaseError>
@@ -156,87 +175,91 @@ pub trait Model: Serialize + DeserializeOwned + Send + Sync + Unpin + 'static {
         Self: Sized + Clone,
     {
         let conn = DB::connection(Self::connection())?;
-        let table = Self::table();
-        let pk = Self::primary_key();
-        let value = serde_json::to_value(self)?;
-        let obj = value.as_object().ok_or_else(|| {
-            DatabaseError::Configuration("Model serialization must result in a JSON object".into())
-        })?;
 
-        let pk_val = obj.get(pk);
-        let has_pk = match pk_val {
-            Some(serde_json::Value::Null) | None => false,
-            _ => true,
-        };
+        #[cfg(not(any(feature = "db-sqlite", feature = "db-mysql")))]
+        match conn {}
 
-        if !has_pk {
-            return Self::create(self.clone()).await;
-        }
+        #[cfg(any(feature = "db-sqlite", feature = "db-mysql"))]
+        {
+            let table = Self::table();
+            let pk = Self::primary_key();
+            let value = serde_json::to_value(self)?;
+            let obj = value.as_object().ok_or_else(|| {
+                DatabaseError::Configuration(
+                    "Model serialization must result in a JSON object".into(),
+                )
+            })?;
 
-        let pk_query_val = QueryValue::from_value(pk_val.unwrap());
+            let Some(pk_val) = obj.get(pk).filter(|v| !v.is_null()) else {
+                return Self::create(self.clone()).await;
+            };
+            let pk_query_val = QueryValue::from_value(pk_val);
 
-        let mut set_clauses = Vec::new();
-        let mut values = Vec::new();
+            let mut set_clauses = Vec::new();
+            let mut values = Vec::new();
 
-        for (k, v) in obj {
-            if k == pk {
-                continue;
+            for (k, v) in obj {
+                if k == pk {
+                    continue;
+                }
+                set_clauses.push(format!("{} = ?", k));
+                values.push(QueryValue::from_value(v));
             }
-            set_clauses.push(format!("{} = ?", k));
-            values.push(QueryValue::from_value(v));
-        }
 
-        let sql = format!(
-            "UPDATE {} SET {} WHERE {} = ?",
-            table,
-            set_clauses.join(", "),
-            pk
-        );
+            let sql = format!(
+                "UPDATE {} SET {} WHERE {} = ?",
+                table,
+                set_clauses.join(", "),
+                pk
+            );
 
-        match conn {
-            DatabaseConnection::Sqlite(pool) => {
-                let mut q = sqlx::query(&sql);
-                for v in values {
-                    q = match v {
+            match conn {
+                #[cfg(feature = "db-sqlite")]
+                DatabaseConnection::Sqlite(pool) => {
+                    let mut q = sqlx::query(&sql);
+                    for v in values {
+                        q = match v {
+                            QueryValue::Null => q.bind(None::<String>),
+                            QueryValue::Int(i) => q.bind(i),
+                            QueryValue::Float(f) => q.bind(f),
+                            QueryValue::String(s) => q.bind(s),
+                            QueryValue::Bool(b) => q.bind(b),
+                        };
+                    }
+                    q = match pk_query_val.clone() {
                         QueryValue::Null => q.bind(None::<String>),
                         QueryValue::Int(i) => q.bind(i),
                         QueryValue::Float(f) => q.bind(f),
                         QueryValue::String(s) => q.bind(s),
                         QueryValue::Bool(b) => q.bind(b),
                     };
+                    q.execute(&pool).await?;
                 }
-                q = match pk_query_val.clone() {
-                    QueryValue::Null => q.bind(None::<String>),
-                    QueryValue::Int(i) => q.bind(i),
-                    QueryValue::Float(f) => q.bind(f),
-                    QueryValue::String(s) => q.bind(s),
-                    QueryValue::Bool(b) => q.bind(b),
-                };
-                q.execute(&pool).await?;
-            }
-            DatabaseConnection::MySql(pool) => {
-                let mut q = sqlx::query(&sql);
-                for v in values {
-                    q = match v {
+                #[cfg(feature = "db-mysql")]
+                DatabaseConnection::MySql(pool) => {
+                    let mut q = sqlx::query(&sql);
+                    for v in values {
+                        q = match v {
+                            QueryValue::Null => q.bind(None::<String>),
+                            QueryValue::Int(i) => q.bind(i),
+                            QueryValue::Float(f) => q.bind(f),
+                            QueryValue::String(s) => q.bind(s),
+                            QueryValue::Bool(b) => q.bind(b),
+                        };
+                    }
+                    q = match pk_query_val.clone() {
                         QueryValue::Null => q.bind(None::<String>),
                         QueryValue::Int(i) => q.bind(i),
                         QueryValue::Float(f) => q.bind(f),
                         QueryValue::String(s) => q.bind(s),
                         QueryValue::Bool(b) => q.bind(b),
                     };
+                    q.execute(&pool).await?;
                 }
-                q = match pk_query_val.clone() {
-                    QueryValue::Null => q.bind(None::<String>),
-                    QueryValue::Int(i) => q.bind(i),
-                    QueryValue::Float(f) => q.bind(f),
-                    QueryValue::String(s) => q.bind(s),
-                    QueryValue::Bool(b) => q.bind(b),
-                };
-                q.execute(&pool).await?;
             }
-        }
 
-        Ok(self.clone())
+            Ok(self.clone())
+        }
     }
 
     async fn delete(&self) -> Result<bool, DatabaseError>
@@ -264,7 +287,9 @@ impl<M: Model> Responsable for M {
     fn to_response(self) -> Response {
         match serde_json::to_string(&self) {
             Ok(json) => Response::ok().json(json),
-            Err(e) => Response::new(Status::InternalServerError).json(format!(r#"{{"error":"{}"}}"#, e)),
+            Err(e) => {
+                Response::new(Status::InternalServerError).json(format!(r#"{{"error":"{}"}}"#, e))
+            }
         }
     }
 }
@@ -278,7 +303,9 @@ impl<M: Model> Responsable for Result<Option<M>, DatabaseError> {
             Err(DatabaseError::ModelNotFound(e)) => {
                 Response::not_found().json(format!(r#"{{"error":"{}"}}"#, e))
             }
-            Err(e) => Response::new(Status::InternalServerError).json(format!(r#"{{"error":"{}"}}"#, e)),
+            Err(e) => {
+                Response::new(Status::InternalServerError).json(format!(r#"{{"error":"{}"}}"#, e))
+            }
         }
     }
 }
@@ -290,7 +317,9 @@ impl<M: Model> Responsable for Result<M, DatabaseError> {
             Err(DatabaseError::ModelNotFound(e)) => {
                 Response::not_found().json(format!(r#"{{"error":"{}"}}"#, e))
             }
-            Err(e) => Response::new(Status::InternalServerError).json(format!(r#"{{"error":"{}"}}"#, e)),
+            Err(e) => {
+                Response::new(Status::InternalServerError).json(format!(r#"{{"error":"{}"}}"#, e))
+            }
         }
     }
 }
@@ -300,9 +329,12 @@ impl<M: Model> Responsable for Result<Vec<M>, DatabaseError> {
         match self {
             Ok(models) => match serde_json::to_string(&models) {
                 Ok(json) => Response::ok().json(json),
-                Err(e) => Response::new(Status::InternalServerError).json(format!(r#"{{"error":"{}"}}"#, e)),
+                Err(e) => Response::new(Status::InternalServerError)
+                    .json(format!(r#"{{"error":"{}"}}"#, e)),
             },
-            Err(e) => Response::new(Status::InternalServerError).json(format!(r#"{{"error":"{}"}}"#, e)),
+            Err(e) => {
+                Response::new(Status::InternalServerError).json(format!(r#"{{"error":"{}"}}"#, e))
+            }
         }
     }
 }

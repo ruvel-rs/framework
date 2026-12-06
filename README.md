@@ -189,6 +189,7 @@ Register resources fluently via `router.resource("articles", ArticleController)`
 - **`Responsable`.** Route handlers can return `&'static str`, `String`, `Cow<str>`, `Box<str>`, `Vec<u8>`, `&'static [u8]`, `Response`, `()`, `(Status, T)`, or `(u16, T)` (falling back to `500` for unmapped codes). Strings become `200 OK` with `Content-Type: text/html; charset=utf-8`.
 - **Responses.** `Response::ok`, `created`, `no_content`, `bad_request`, `not_found`, and `not_implemented`, plus `.text()`, `.json()`, `.html()`, and `.header()`. Numeric constants such as `Response::HTTP_OK` are available. `Status` covers standard RFC codes, with `code()` and `message()`. Non-`1xx` responses (including early parser errors) automatically emit an RFC 9110 IMF-fixdate `Date` header backed by a lock-free monotonic cached clock unless a `Date` header is already set. `1xx`/`204`/`205`/`304` omit default `Content-Type` and obey RFC framing rules, user `Transfer-Encoding` headers are stripped, and CRLF-injecting headers are dropped.
 - **Headers.** `Headers` looks up names without regard to case, preserves original casing, and iterates without heap allocations.
+- **Database & Eloquent (optional).** `sqlx` is opt-in and gated behind Cargo features: `db` enables `sqlx` and `ruvel::database` (`DatabaseManager`, `DatabaseServiceProvider`, `QueryBuilder`, `Model`), `db-sqlite` enables `db` + `sqlx/sqlite`, `db-mysql` enables `db` + `sqlx/mysql` (also used for MariaDB), and `db-postgres` enables `db` + `sqlx/postgres` (PostgreSQL driver integration in `ruvel::database` is not implemented yet).
 
 ```rust
 use ruvel::foundation::Application;
@@ -258,7 +259,7 @@ src/
 │   ├── http/                # HTTP kernel contract
 │   ├── pipeline/            # Pipeable contract
 │   └── support/             # Responsable contract
-├── database/                # DatabaseManager, SQLite/MySQL connections, QueryBuilder, Eloquent Model
+├── database/                # Optional (`db` feature) DatabaseManager, SQLite/MySQL connections (`db-sqlite`/`db-mysql`/`db-postgres` features), QueryBuilder, Eloquent Model
 ├── events/                  # EventServiceProvider
 ├── foundation/              # Application bootstrap, Scheduler, and crate-private configuration/ (ApplicationBuilder, Middleware, Routing)
 ├── http/

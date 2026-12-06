@@ -9,6 +9,7 @@ use tokio::net::{TcpListener, TcpSocket, lookup_host};
 
 use crate::constants::{KEEP_ALIVE_TIMEOUT_SECS, LISTEN_BACKLOG};
 use crate::container::Container;
+#[cfg(feature = "db")]
 use crate::database::{DatabaseManager, DatabaseServiceProvider};
 use crate::events::EventServiceProvider;
 use crate::foundation::Scheduler;
@@ -70,17 +71,21 @@ impl Application {
         self.register_provider(LogServiceProvider);
         self.register_provider(RoutingServiceProvider);
 
-        let db_provider = Box::new(DatabaseServiceProvider);
-        // Synchronously initialize the database service provider bindings into container
-        let db_manager = Arc::new(DatabaseManager::new());
-        DatabaseManager::register_global(Arc::clone(&db_manager));
-        self.container.instance((*db_manager).clone());
-        self.providers.push(db_provider);
+        #[cfg(feature = "db")]
+        {
+            let db_provider = Box::new(DatabaseServiceProvider);
+            // Synchronously initialize the database service provider bindings into container
+            let db_manager = Arc::new(DatabaseManager::new());
+            DatabaseManager::register_global(Arc::clone(&db_manager));
+            self.container.instance((*db_manager).clone());
+            self.providers.push(db_provider);
+        }
     }
 
     /// Register the core class aliases in the container.
     pub fn register_core_container_aliases(&mut self) {
         self.container.alias::<Container>("app");
+        #[cfg(feature = "db")]
         self.container.alias::<DatabaseManager>("db");
         self.container.alias::<Router>("router");
         self.container.alias::<Kernel>("kernel");

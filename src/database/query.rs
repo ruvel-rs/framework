@@ -1,7 +1,8 @@
 use crate::database::connection::DatabaseConnection;
-use crate::database::error::DatabaseError;
 use crate::database::database_manager::DB;
+use crate::database::error::DatabaseError;
 use serde::de::DeserializeOwned;
+#[cfg(any(feature = "db-sqlite", feature = "db-mysql"))]
 use sqlx::{Column, Row};
 use std::marker::PhantomData;
 
@@ -53,13 +54,21 @@ pub struct QueryBuilder<T> {
     connection_name: Option<String>,
     wheres: Vec<WhereClause>,
     order_by: Option<(String, String)>,
+    #[cfg_attr(
+        not(any(feature = "db-sqlite", feature = "db-mysql")),
+        allow(dead_code)
+    )]
     limit: Option<usize>,
     offset: Option<usize>,
     _phantom: PhantomData<T>,
 }
 
 impl<T> QueryBuilder<T> {
-    pub fn new(table: impl Into<String>, primary_key: impl Into<String>, connection_name: Option<String>) -> Self {
+    pub fn new(
+        table: impl Into<String>,
+        primary_key: impl Into<String>,
+        connection_name: Option<String>,
+    ) -> Self {
         Self {
             table: table.into(),
             primary_key: primary_key.into(),
@@ -114,6 +123,7 @@ impl<T> QueryBuilder<T> {
         DB::connection(self.connection_name.as_deref())
     }
 
+    #[cfg(any(feature = "db-sqlite", feature = "db-mysql"))]
     fn build_select_sql(&self) -> (String, Vec<QueryValue>) {
         let mut sql = format!("SELECT * FROM {}", self.table);
         let mut params = Vec::new();
@@ -146,6 +156,7 @@ impl<T> QueryBuilder<T> {
         (sql, params)
     }
 
+    #[cfg(any(feature = "db-sqlite", feature = "db-mysql"))]
     fn build_count_sql(&self) -> (String, Vec<QueryValue>) {
         let mut sql = format!("SELECT COUNT(*) as count FROM {}", self.table);
         let mut params = Vec::new();
@@ -167,6 +178,7 @@ impl<T> QueryBuilder<T> {
     }
 }
 
+#[cfg(feature = "db-sqlite")]
 fn row_to_json_sqlite(row: &sqlx::sqlite::SqliteRow) -> serde_json::Value {
     let mut map = serde_json::Map::new();
     for col in row.columns() {
@@ -191,6 +203,7 @@ fn row_to_json_sqlite(row: &sqlx::sqlite::SqliteRow) -> serde_json::Value {
     serde_json::Value::Object(map)
 }
 
+#[cfg(feature = "db-mysql")]
 fn row_to_json_mysql(row: &sqlx::mysql::MySqlRow) -> serde_json::Value {
     let mut map = serde_json::Map::new();
     for col in row.columns() {
@@ -216,50 +229,59 @@ fn row_to_json_mysql(row: &sqlx::mysql::MySqlRow) -> serde_json::Value {
 
 impl<T: DeserializeOwned + Send + Unpin> QueryBuilder<T> {
     pub async fn get(&self) -> Result<Vec<T>, DatabaseError> {
-        let (sql, params) = self.build_select_sql();
         let conn = self.connection()?;
 
-        let mut results = Vec::new();
-        match conn {
-            DatabaseConnection::Sqlite(pool) => {
-                let mut query = sqlx::query(&sql);
-                for p in params {
-                    query = match p {
-                        QueryValue::Null => query.bind(None::<String>),
-                        QueryValue::Int(i) => query.bind(i),
-                        QueryValue::Float(f) => query.bind(f),
-                        QueryValue::String(s) => query.bind(s),
-                        QueryValue::Bool(b) => query.bind(b),
-                    };
-                }
-                let rows = query.fetch_all(&pool).await?;
-                for row in rows {
-                    let json_val = row_to_json_sqlite(&row);
-                    let item: T = serde_json::from_value(json_val)?;
-                    results.push(item);
-                }
-            }
-            DatabaseConnection::MySql(pool) => {
-                let mut query = sqlx::query(&sql);
-                for p in params {
-                    query = match p {
-                        QueryValue::Null => query.bind(None::<String>),
-                        QueryValue::Int(i) => query.bind(i),
-                        QueryValue::Float(f) => query.bind(f),
-                        QueryValue::String(s) => query.bind(s),
-                        QueryValue::Bool(b) => query.bind(b),
-                    };
-                }
-                let rows = query.fetch_all(&pool).await?;
-                for row in rows {
-                    let json_val = row_to_json_mysql(&row);
-                    let item: T = serde_json::from_value(json_val)?;
-                    results.push(item);
-                }
-            }
-        }
+        #[cfg(not(any(feature = "db-sqlite", feature = "db-mysql")))]
+        match conn {}
 
-        Ok(results)
+        #[cfg(any(feature = "db-sqlite", feature = "db-mysql"))]
+        {
+            let (sql, params) = self.build_select_sql();
+
+            let mut results = Vec::new();
+            match conn {
+                #[cfg(feature = "db-sqlite")]
+                DatabaseConnection::Sqlite(pool) => {
+                    let mut query = sqlx::query(&sql);
+                    for p in params {
+                        query = match p {
+                            QueryValue::Null => query.bind(None::<String>),
+                            QueryValue::Int(i) => query.bind(i),
+                            QueryValue::Float(f) => query.bind(f),
+                            QueryValue::String(s) => query.bind(s),
+                            QueryValue::Bool(b) => query.bind(b),
+                        };
+                    }
+                    let rows = query.fetch_all(&pool).await?;
+                    for row in rows {
+                        let json_val = row_to_json_sqlite(&row);
+                        let item: T = serde_json::from_value(json_val)?;
+                        results.push(item);
+                    }
+                }
+                #[cfg(feature = "db-mysql")]
+                DatabaseConnection::MySql(pool) => {
+                    let mut query = sqlx::query(&sql);
+                    for p in params {
+                        query = match p {
+                            QueryValue::Null => query.bind(None::<String>),
+                            QueryValue::Int(i) => query.bind(i),
+                            QueryValue::Float(f) => query.bind(f),
+                            QueryValue::String(s) => query.bind(s),
+                            QueryValue::Bool(b) => query.bind(b),
+                        };
+                    }
+                    let rows = query.fetch_all(&pool).await?;
+                    for row in rows {
+                        let json_val = row_to_json_mysql(&row);
+                        let item: T = serde_json::from_value(json_val)?;
+                        results.push(item);
+                    }
+                }
+            }
+
+            Ok(results)
+        }
     }
 
     pub async fn first(&self) -> Result<Option<T>, DatabaseError> {
@@ -278,87 +300,105 @@ impl<T: DeserializeOwned + Send + Unpin> QueryBuilder<T> {
     }
 
     pub async fn count(&self) -> Result<i64, DatabaseError> {
-        let (sql, params) = self.build_count_sql();
         let conn = self.connection()?;
 
-        match conn {
-            DatabaseConnection::Sqlite(pool) => {
-                let mut query = sqlx::query_scalar::<_, i64>(&sql);
-                for p in params {
-                    query = match p {
-                        QueryValue::Null => query.bind(None::<String>),
-                        QueryValue::Int(i) => query.bind(i),
-                        QueryValue::Float(f) => query.bind(f),
-                        QueryValue::String(s) => query.bind(s),
-                        QueryValue::Bool(b) => query.bind(b),
-                    };
+        #[cfg(not(any(feature = "db-sqlite", feature = "db-mysql")))]
+        match conn {}
+
+        #[cfg(any(feature = "db-sqlite", feature = "db-mysql"))]
+        {
+            let (sql, params) = self.build_count_sql();
+
+            match conn {
+                #[cfg(feature = "db-sqlite")]
+                DatabaseConnection::Sqlite(pool) => {
+                    let mut query = sqlx::query_scalar::<_, i64>(&sql);
+                    for p in params {
+                        query = match p {
+                            QueryValue::Null => query.bind(None::<String>),
+                            QueryValue::Int(i) => query.bind(i),
+                            QueryValue::Float(f) => query.bind(f),
+                            QueryValue::String(s) => query.bind(s),
+                            QueryValue::Bool(b) => query.bind(b),
+                        };
+                    }
+                    let count = query.fetch_one(&pool).await?;
+                    Ok(count)
                 }
-                let count = query.fetch_one(&pool).await?;
-                Ok(count)
-            }
-            DatabaseConnection::MySql(pool) => {
-                let mut query = sqlx::query_scalar::<_, i64>(&sql);
-                for p in params {
-                    query = match p {
-                        QueryValue::Null => query.bind(None::<String>),
-                        QueryValue::Int(i) => query.bind(i),
-                        QueryValue::Float(f) => query.bind(f),
-                        QueryValue::String(s) => query.bind(s),
-                        QueryValue::Bool(b) => query.bind(b),
-                    };
+                #[cfg(feature = "db-mysql")]
+                DatabaseConnection::MySql(pool) => {
+                    let mut query = sqlx::query_scalar::<_, i64>(&sql);
+                    for p in params {
+                        query = match p {
+                            QueryValue::Null => query.bind(None::<String>),
+                            QueryValue::Int(i) => query.bind(i),
+                            QueryValue::Float(f) => query.bind(f),
+                            QueryValue::String(s) => query.bind(s),
+                            QueryValue::Bool(b) => query.bind(b),
+                        };
+                    }
+                    let count = query.fetch_one(&pool).await?;
+                    Ok(count)
                 }
-                let count = query.fetch_one(&pool).await?;
-                Ok(count)
             }
         }
     }
 
     pub async fn delete_query(&self) -> Result<u64, DatabaseError> {
-        let mut sql = format!("DELETE FROM {}", self.table);
-        let mut params = Vec::new();
-
-        if !self.wheres.is_empty() {
-            sql.push_str(" WHERE ");
-            let clauses: Vec<String> = self
-                .wheres
-                .iter()
-                .map(|w| {
-                    params.push(w.value.clone());
-                    format!("{} {} ?", w.column, w.operator)
-                })
-                .collect();
-            sql.push_str(&clauses.join(" AND "));
-        }
-
         let conn = self.connection()?;
-        match conn {
-            DatabaseConnection::Sqlite(pool) => {
-                let mut query = sqlx::query(&sql);
-                for p in params {
-                    query = match p {
-                        QueryValue::Null => query.bind(None::<String>),
-                        QueryValue::Int(i) => query.bind(i),
-                        QueryValue::Float(f) => query.bind(f),
-                        QueryValue::String(s) => query.bind(s),
-                        QueryValue::Bool(b) => query.bind(b),
-                    };
-                }
-                let res = query.execute(&pool).await?;
-                Ok(res.rows_affected())
+
+        #[cfg(not(any(feature = "db-sqlite", feature = "db-mysql")))]
+        match conn {}
+
+        #[cfg(any(feature = "db-sqlite", feature = "db-mysql"))]
+        {
+            let mut sql = format!("DELETE FROM {}", self.table);
+            let mut params = Vec::new();
+
+            if !self.wheres.is_empty() {
+                sql.push_str(" WHERE ");
+                let clauses: Vec<String> = self
+                    .wheres
+                    .iter()
+                    .map(|w| {
+                        params.push(w.value.clone());
+                        format!("{} {} ?", w.column, w.operator)
+                    })
+                    .collect();
+                sql.push_str(&clauses.join(" AND "));
             }
-            DatabaseConnection::MySql(pool) => {
-                let mut query = sqlx::query(&sql);
-                for p in params {
-                    query = match p {
-                        QueryValue::Null => query.bind(None::<String>),
-                        QueryValue::Int(i) => query.bind(i),
-                        QueryValue::Float(f) => query.bind(f),
-                        QueryValue::String(s) => query.bind(s),
-                        QueryValue::Bool(b) => query.bind(b),
-                    };
+
+            match conn {
+                #[cfg(feature = "db-sqlite")]
+                DatabaseConnection::Sqlite(pool) => {
+                    let mut query = sqlx::query(&sql);
+                    for p in params {
+                        query = match p {
+                            QueryValue::Null => query.bind(None::<String>),
+                            QueryValue::Int(i) => query.bind(i),
+                            QueryValue::Float(f) => query.bind(f),
+                            QueryValue::String(s) => query.bind(s),
+                            QueryValue::Bool(b) => query.bind(b),
+                        };
+                    }
+                    let res = query.execute(&pool).await?;
+                    Ok(res.rows_affected())
                 }
-                let res = query.execute(&pool).await?;
-                Ok(res.rows_affected())
+                #[cfg(feature = "db-mysql")]
+                DatabaseConnection::MySql(pool) => {
+                    let mut query = sqlx::query(&sql);
+                    for p in params {
+                        query = match p {
+                            QueryValue::Null => query.bind(None::<String>),
+                            QueryValue::Int(i) => query.bind(i),
+                            QueryValue::Float(f) => query.bind(f),
+                            QueryValue::String(s) => query.bind(s),
+                            QueryValue::Bool(b) => query.bind(b),
+                        };
+                    }
+                    let res = query.execute(&pool).await?;
+                    Ok(res.rows_affected())
+                }
             }
         }
     }

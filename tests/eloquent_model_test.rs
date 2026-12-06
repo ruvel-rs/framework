@@ -1,3 +1,5 @@
+#![cfg(feature = "db-sqlite")]
+
 use ruvel::database::eloquent::Model;
 use ruvel::database::{DatabaseConnection, DatabaseError};
 use ruvel::foundation::Application;
@@ -33,7 +35,9 @@ async fn test_database_manager_and_eloquent_crud() {
     .unwrap();
 
     let app = Application::configure("").create();
-    let db = app.make::<ruvel::database::DatabaseManager>().expect("DatabaseManager registered by DatabaseServiceProvider");
+    let db = app
+        .make::<ruvel::database::DatabaseManager>()
+        .expect("DatabaseManager registered by DatabaseServiceProvider");
     db.add_connection("sqlite", DatabaseConnection::Sqlite(pool));
     db.set_default_connection("sqlite");
 
