@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.21.0](https://github.com/ruvel-rs/framework/compare/ruvel-v0.20.0...ruvel-v0.21.0) (2026-12-06)
+
+
+### Features
+
+* **database:** gate sqlx and database drivers behind db features ([9394e51](https://github.com/ruvel-rs/framework/commit/9394e51911b8d9e9789b93ce0727479eb4398f96))
+
 ## [0.20.0](https://github.com/ruvel-rs/framework/compare/ruvel-v0.19.2...ruvel-v0.20.0) (2026-12-06)
 
 
