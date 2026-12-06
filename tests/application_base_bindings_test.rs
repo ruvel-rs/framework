@@ -1,4 +1,5 @@
 use ruvel::container::Container;
+#[cfg(feature = "db")]
 use ruvel::database::DatabaseManager;
 use ruvel::foundation::Application;
 
@@ -15,9 +16,15 @@ fn test_application_base_bindings_and_aliases() {
     app.container.instance(1234usize);
     assert_eq!(*app_by_alias.make::<usize>().unwrap(), 1234usize);
 
-    let db_by_alias = app.container.make_alias::<DatabaseManager>("db");
-    assert!(db_by_alias.is_ok());
+    #[cfg(feature = "db")]
+    {
+        let db_by_alias = app.container.make_alias::<DatabaseManager>("db");
+        assert!(db_by_alias.is_ok());
+    }
 
     // Test that base providers are registered
+    #[cfg(feature = "db")]
     assert_eq!(app.providers.len(), 4);
+    #[cfg(not(feature = "db"))]
+    assert_eq!(app.providers.len(), 3);
 }
