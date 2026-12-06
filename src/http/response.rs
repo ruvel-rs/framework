@@ -173,17 +173,26 @@ impl Response {
         self
     }
 
+    pub(crate) fn trusted_header(
+        mut self,
+        key: &'static str,
+        value: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        self.headers.insert_trusted(key, value);
+        self
+    }
+
     /// Set response body as plain text (`Content-Type: text/plain; charset=utf-8`).
     pub fn text(mut self, body: impl Into<String>) -> Self {
         self.headers
-            .insert("Content-Type", "text/plain; charset=utf-8");
+            .set_trusted_content_type("text/plain; charset=utf-8");
         self.body = body.into().into_bytes();
         self
     }
 
     /// Set response body as JSON (`Content-Type: application/json`).
     pub fn json(mut self, json_str: impl Into<String>) -> Self {
-        self.headers.insert("Content-Type", "application/json");
+        self.headers.set_trusted_content_type("application/json");
         self.body = json_str.into().into_bytes();
         self
     }
@@ -191,7 +200,7 @@ impl Response {
     /// Set response body as HTML (`Content-Type: text/html; charset=utf-8`).
     pub fn html(mut self, html_str: impl Into<String>) -> Self {
         self.headers
-            .insert("Content-Type", "text/html; charset=utf-8");
+            .set_trusted_content_type("text/html; charset=utf-8");
         self.body = html_str.into().into_bytes();
         self
     }
@@ -199,7 +208,7 @@ impl Response {
     /// Set response body as raw binary bytes (`Content-Type: application/octet-stream`).
     pub fn bytes(mut self, body: impl Into<Vec<u8>>) -> Self {
         self.headers
-            .insert("Content-Type", "application/octet-stream");
+            .set_trusted_content_type("application/octet-stream");
         self.body = body.into();
         self
     }
@@ -310,7 +319,7 @@ impl Response {
         let suppress_body = self.suppresses_body(is_head);
         let preserve_manual_cl =
             !forbid_content_length && !is_reset_content && (is_head || is_not_modified);
-        let has_manual_cl = preserve_manual_cl && self.headers.contains_key("Content-Length");
+        let has_manual_cl = preserve_manual_cl && self.headers.has_content_length();
 
         if !forbid_content_length && !has_manual_cl {
             let auto_cl = if is_reset_content {
@@ -329,25 +338,30 @@ impl Response {
             }
         }
 
+        let needs_validation = self.headers.needs_wire_validation();
+        let check_te = self.headers.has_transfer_encoding();
+        let check_cl = self.headers.has_content_length();
+        let check_date = !is_informational && self.headers.has_date();
         let skip_header_cl = forbid_content_length || !has_manual_cl;
         let mut emitted_manual_cl = false;
         let mut has_manual_date = false;
         for (k, v) in self.headers.iter() {
-            if !crate::http::parser::syntax::is_valid_token(k.as_bytes())
-                || v.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+            if needs_validation
+                && (!crate::http::parser::syntax::is_valid_token(k.as_bytes())
+                    || v.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')))
             {
                 continue;
             }
-            if k.len() == 17 && k.eq_ignore_ascii_case("transfer-encoding") {
+            if check_te && k.len() == 17 && k.eq_ignore_ascii_case("transfer-encoding") {
                 // `Response` frames bodies via `Content-Length`; never emit conflicting `Transfer-Encoding`.
                 continue;
             }
-            if k.len() == 14 && k.eq_ignore_ascii_case("content-length") {
+            if check_cl && k.len() == 14 && k.eq_ignore_ascii_case("content-length") {
                 if skip_header_cl || emitted_manual_cl {
                     continue;
                 }
                 emitted_manual_cl = true;
-            } else if !is_informational && k.len() == 4 && k.eq_ignore_ascii_case("date") {
+            } else if check_date && k.len() == 4 && k.eq_ignore_ascii_case("date") {
                 has_manual_date = true;
             }
             if !sink.write_bytes(k.as_bytes())

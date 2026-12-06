@@ -186,7 +186,9 @@ impl Router {
         let fallback_chain = ArcSwap::from_pointee(Arc::clone(&fallback_handler));
 
         let options_asterisk_handler: HandlerFn = Arc::new(|_req| {
-            Box::pin(async { Response::no_content().header("Allow", SUPPORTED_METHODS_ALLOW) })
+            Box::pin(async {
+                Response::no_content().trusted_header("Allow", SUPPORTED_METHODS_ALLOW)
+            })
         });
         let options_asterisk_chain = ArcSwap::from_pointee(Arc::clone(&options_asterisk_handler));
 
@@ -569,7 +571,7 @@ impl Router {
                     "text/plain; charset=utf-8",
                     b"405 Method Not Allowed".to_vec(),
                 )
-                .header("Allow", allow_header)
+                .trusted_header("Allow", allow_header)
             });
         }
         let handler: HandlerFn = Arc::new(move |_req| {
@@ -580,7 +582,7 @@ impl Router {
                     "text/plain; charset=utf-8",
                     b"405 Method Not Allowed".to_vec(),
                 )
-                .header("Allow", allow_header)
+                .trusted_header("Allow", allow_header)
             })
         });
         let global = self.middlewares.load();

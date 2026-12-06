@@ -19,10 +19,10 @@ use crate::constants::RESPONSE_BUFFER_SIZE;
 use crate::http::parser::h1;
 use crate::http::{Kernel, Method, Request, Status, Version};
 
-use idle::{IdleTracker, ReadOutcome, read_with_idle_timeout};
+use idle::{IdlePolicy, NoTimeout, ReadOutcome, WithIdleTimeout};
 use io::{
-    HTTP_100_CONTINUE, flush_response_buffer, inspect_connection_tokens, write_error_and_close,
-    write_response_buffered,
+    HTTP_100_CONTINUE, flush_response_buffer, inspect_connection_tokens, write_all_and_flush,
+    write_error_and_close, write_response_buffered,
 };
 use validate::{SUPPORTED_METHODS_ALLOW, ServerPolicy};
 
@@ -50,7 +50,7 @@ impl Server {
         let _date_ticker = date::start_server_ticker();
 
         loop {
-            let (socket, _) = match listener.accept().await {
+            let (socket, _) = match tokio::task::unconstrained(listener.accept()).await {
                 Ok(conn) => conn,
                 Err(err)
                     if matches!(
@@ -72,12 +72,37 @@ impl Server {
             let kernel_clone = Arc::clone(&self.kernel);
             let keep_alive_timeout = self.keep_alive_timeout;
 
-            tokio::spawn(serve_connection(socket, kernel_clone, keep_alive_timeout));
+            if keep_alive_timeout.is_zero() {
+                tokio::spawn(serve_connection_with::<NoTimeout, _>(
+                    socket,
+                    kernel_clone,
+                    Duration::ZERO,
+                ));
+            } else {
+                tokio::spawn(serve_connection_with::<WithIdleTimeout, _>(
+                    socket,
+                    kernel_clone,
+                    keep_alive_timeout,
+                ));
+            }
         }
     }
 }
 
+#[cfg(test)]
 async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: S,
+    kernel: Arc<Kernel>,
+    keep_alive_timeout: Duration,
+) {
+    if keep_alive_timeout.is_zero() {
+        serve_connection_with::<NoTimeout, _>(socket, kernel, Duration::ZERO).await;
+    } else {
+        serve_connection_with::<WithIdleTimeout, _>(socket, kernel, keep_alive_timeout).await;
+    }
+}
+
+async fn serve_connection_with<P: IdlePolicy, S: AsyncRead + AsyncWrite + Unpin>(
     mut socket: S,
     kernel: Arc<Kernel>,
     keep_alive_timeout: Duration,
@@ -85,8 +110,8 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let mut conn = h1::Conn::new();
     let mut response_buffer = vec![0u8; RESPONSE_BUFFER_SIZE];
     let mut resp_len = 0usize;
-    let mut idle = IdleTracker::new(keep_alive_timeout);
-    let mut idle_sleep = std::pin::pin!(None::<tokio::time::Sleep>);
+    let mut idle = P::new_tracker(keep_alive_timeout);
+    let mut idle_sleep = std::pin::pin!(P::new_sleep_slot());
 
     'connection: loop {
         let mut close_connection = false;
@@ -154,12 +179,15 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 fut.await
             };
 
-            let (res_wants_close, res_has_keep_alive) =
-                inspect_connection_tokens(response.headers.get_all("Connection"));
+            let (res_wants_close, res_has_keep_alive) = if response.headers.has_connection() {
+                inspect_connection_tokens(response.headers.get_all("Connection"))
+            } else {
+                (false, false)
+            };
             if req_wants_close && !res_wants_close {
-                response.headers.insert("Connection", "close");
+                response.headers.insert_trusted("Connection", "close");
             } else if is_http10 && keep_alive && !res_wants_close && !res_has_keep_alive {
-                response.headers.insert("Connection", "keep-alive");
+                response.headers.insert_trusted("Connection", "keep-alive");
             }
 
             if !write_response_buffered(
@@ -189,19 +217,19 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
             break 'connection;
         }
         if handled_any {
-            idle.note_activity();
+            P::note_activity(&mut idle);
         }
 
         // Emit interim `100 Continue` if the in-progress request requested it.
         if conn.take_expect_100_continue()
-            && (socket.write_all(HTTP_100_CONTINUE).await.is_err() || socket.flush().await.is_err())
+            && !write_all_and_flush(&mut socket, HTTP_100_CONTINUE).await
         {
             break 'connection;
         }
 
         // Prepare buffer capacity for current phase and read from socket with lazy idle timeout.
         conn.prepare_read();
-        match read_with_idle_timeout(&mut conn, &mut socket, &mut idle, idle_sleep.as_mut()).await {
+        match P::read(&mut conn, &mut socket, &mut idle, idle_sleep.as_mut()).await {
             ReadOutcome::Read(0) => break 'connection, // Client closed connection
             ReadOutcome::Read(_) => {}
             ReadOutcome::TimedOut => {

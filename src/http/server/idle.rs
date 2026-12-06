@@ -2,6 +2,7 @@
 
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -11,10 +12,92 @@ use crate::http::parser::h1;
 
 use super::date::cached_secs;
 
+static JITTER_SEQ: AtomicU64 = AtomicU64::new(0);
+
 pub(super) enum ReadOutcome {
     Read(usize),
     TimedOut,
     Err,
+}
+
+/// Compile-time idle timeout strategy for `serve_connection_with`, keeping zero-timeout
+/// connections completely free of timer state on the task stack.
+pub(super) trait IdlePolicy {
+    type Tracker: Unpin;
+    type SleepSlot;
+
+    fn new_tracker(timeout: Duration) -> Self::Tracker;
+    fn new_sleep_slot() -> Self::SleepSlot;
+    fn note_activity(tracker: &mut Self::Tracker);
+    async fn read<S: AsyncRead + Unpin>(
+        conn: &mut h1::Conn,
+        socket: &mut S,
+        idle: &mut Self::Tracker,
+        idle_sleep: Pin<&mut Self::SleepSlot>,
+    ) -> ReadOutcome;
+}
+
+/// Disabled keep-alive timeout path: zero timer state and direct socket reads.
+pub(super) struct NoTimeout;
+
+impl IdlePolicy for NoTimeout {
+    type Tracker = ();
+    type SleepSlot = ();
+
+    #[inline(always)]
+    fn new_tracker(_timeout: Duration) -> Self::Tracker {}
+
+    #[inline(always)]
+    fn new_sleep_slot() -> Self::SleepSlot {}
+
+    #[inline(always)]
+    fn note_activity(_tracker: &mut Self::Tracker) {}
+
+    #[inline]
+    async fn read<S: AsyncRead + Unpin>(
+        conn: &mut h1::Conn,
+        socket: &mut S,
+        _idle: &mut Self::Tracker,
+        _idle_sleep: Pin<&mut Self::SleepSlot>,
+    ) -> ReadOutcome {
+        match conn.fill_async(socket).await {
+            Ok(n) => ReadOutcome::Read(n),
+            Err(_) => ReadOutcome::Err,
+        }
+    }
+}
+
+/// Lazy timer-wheel idle timeout path for connections with a positive timeout.
+pub(super) struct WithIdleTimeout;
+
+impl IdlePolicy for WithIdleTimeout {
+    type Tracker = IdleTracker;
+    type SleepSlot = Option<tokio::time::Sleep>;
+
+    #[inline]
+    fn new_tracker(timeout: Duration) -> Self::Tracker {
+        IdleTracker::new(timeout)
+    }
+
+    #[inline]
+    fn new_sleep_slot() -> Self::SleepSlot {
+        None
+    }
+
+    #[inline]
+    fn note_activity(tracker: &mut Self::Tracker) {
+        tracker.note_activity();
+    }
+
+    #[inline]
+    async fn read<S: AsyncRead + Unpin>(
+        conn: &mut h1::Conn,
+        socket: &mut S,
+        idle: &mut Self::Tracker,
+        idle_sleep: Pin<&mut Self::SleepSlot>,
+    ) -> ReadOutcome {
+        read_with_idle_timeout(conn, socket, idle, idle_sleep).await
+    }
 }
 
 /// Low-overhead per-connection idle timeout tracker.
@@ -28,6 +111,7 @@ pub(super) enum ReadOutcome {
 ///   timeouts or standalone unit tests.
 pub(super) struct IdleTracker {
     timeout: Duration,
+    initial_jitter: Duration,
     use_coarse_clock: bool,
     activity_seen: bool,
     last_activity_sec: u64,
@@ -40,8 +124,20 @@ impl IdleTracker {
         let cached = cached_secs();
         let use_coarse_clock =
             timeout >= Duration::from_secs(2) && timeout.subsec_nanos() == 0 && cached.is_some();
+        let initial_jitter = if timeout >= Duration::from_secs(2) {
+            // Spread initial timer deadlines across 1s to avoid synchronized timer-wheel storms.
+            let jitter_ms = ((JITTER_SEQ
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_mul(2_654_435_761))
+                >> 22)
+                % 1000;
+            Duration::from_millis(jitter_ms)
+        } else {
+            Duration::ZERO
+        };
         Self {
             timeout,
+            initial_jitter,
             use_coarse_clock,
             activity_seen: false,
             last_activity_sec: cached.unwrap_or(0),
@@ -118,7 +214,7 @@ pub(super) async fn read_with_idle_timeout<S: AsyncRead + Unpin>(
         if idle_sleep.as_ref().is_none() {
             idle_sleep
                 .as_mut()
-                .set(Some(tokio::time::sleep(idle.timeout)));
+                .set(Some(tokio::time::sleep(idle.timeout + idle.initial_jitter)));
             idle.activity_seen = false;
         }
 

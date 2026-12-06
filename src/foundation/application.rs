@@ -1,11 +1,13 @@
 use std::env;
 use std::error::Error;
+use std::io;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket, lookup_host};
 
-use crate::constants::KEEP_ALIVE_TIMEOUT_SECS;
+use crate::constants::{KEEP_ALIVE_TIMEOUT_SECS, LISTEN_BACKLOG};
 use crate::container::Container;
 use crate::database::{DatabaseManager, DatabaseServiceProvider};
 use crate::events::EventServiceProvider;
@@ -170,7 +172,7 @@ impl Application {
     /// Start the TCP listener (analogous to `public/index.php` `$kernel->handle()`).
     async fn listen(self, host: String, port: u16) -> Result<(), Box<dyn Error>> {
         let addr = format!("{}:{}", host, port);
-        let listener = TcpListener::bind(&addr).await?;
+        let listener = bind_tcp_listener(&addr, LISTEN_BACKLOG).await?;
         println!("🚀 Ruvel native server running on http://{}", addr);
 
         self.serve(listener).await
@@ -189,4 +191,37 @@ impl Application {
             .serve(listener)
             .await
     }
+}
+
+async fn bind_tcp_listener(addr: &str, backlog: u32) -> io::Result<TcpListener> {
+    let mut last_err = None;
+    for sock_addr in lookup_host(addr).await? {
+        let socket = match sock_addr {
+            SocketAddr::V4(_) => TcpSocket::new_v4(),
+            SocketAddr::V6(_) => TcpSocket::new_v6(),
+        };
+        let socket = match socket {
+            Ok(s) => s,
+            Err(err) => {
+                last_err = Some(err);
+                continue;
+            }
+        };
+        #[cfg(not(windows))]
+        let _ = socket.set_reuseaddr(true);
+        if let Err(err) = socket.bind(sock_addr) {
+            last_err = Some(err);
+            continue;
+        }
+        match socket.listen(backlog) {
+            Ok(listener) => return Ok(listener),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "could not resolve to any address",
+        )
+    }))
 }

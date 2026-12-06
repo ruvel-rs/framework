@@ -106,6 +106,15 @@ pub const RESPONSE_BUFFER_SIZE: usize = parse_env_usize(
     RV_RESPONSE_BUFFER_SIZE,
 );
 
+const RV_LISTEN_BACKLOG: usize = 32000;
+/// TCP listen backlog passed to `TcpSocket::listen` (clamped by the OS `net.core.somaxconn`).
+///
+/// Configured at compile time via `RV_LISTEN_BACKLOG` (fallback: `4096`).
+pub const LISTEN_BACKLOG: u32 = const_min(
+    parse_env_usize(option_env!("RV_LISTEN_BACKLOG"), RV_LISTEN_BACKLOG),
+    u32::MAX as usize,
+) as u32;
+
 // Default compile-time fallback for `KEEP_ALIVE_TIMEOUT_SECS` (5 seconds).
 const RV_KEEP_ALIVE_TIMEOUT_SECS: usize = 5;
 /// Idle timeout in seconds for keep-alive connections waiting for the next request or
