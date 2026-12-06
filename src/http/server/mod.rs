@@ -3,6 +3,8 @@
 pub(crate) mod date;
 mod idle;
 mod io;
+#[cfg(feature = "tls")]
+pub(crate) mod tls;
 pub(crate) mod validate;
 
 use std::error::Error;
@@ -13,7 +15,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 
 use crate::constants::RESPONSE_BUFFER_SIZE;
 use crate::http::parser::h1;
@@ -31,6 +33,8 @@ pub(crate) struct Server {
     kernel: Arc<Kernel>,
     tcp_no_delay: bool,
     keep_alive_timeout: Duration,
+    #[cfg(feature = "tls")]
+    tls: Option<tls::TlsConfig>,
 }
 
 impl Server {
@@ -43,32 +47,34 @@ impl Server {
             kernel,
             tcp_no_delay,
             keep_alive_timeout,
+            #[cfg(feature = "tls")]
+            tls: None,
         }
+    }
+
+    #[cfg(feature = "tls")]
+    pub(crate) fn with_tls(mut self, tls: Option<tls::TlsConfig>) -> Self {
+        self.tls = tls;
+        self
     }
 
     pub(crate) async fn serve(self, listener: TcpListener) -> Result<(), Box<dyn Error>> {
         let _date_ticker = date::start_server_ticker();
 
+        #[cfg(feature = "tls")]
+        if let Some(tls_cfg) = self.tls {
+            return serve_tls_loop(
+                listener,
+                self.kernel,
+                self.tcp_no_delay,
+                self.keep_alive_timeout,
+                tls_cfg,
+            )
+            .await;
+        }
+
         loop {
-            let (socket, _) = match tokio::task::unconstrained(listener.accept()).await {
-                Ok(conn) => conn,
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        ErrorKind::ConnectionReset
-                            | ErrorKind::ConnectionAborted
-                            | ErrorKind::Interrupted
-                    ) =>
-                {
-                    continue;
-                }
-                Err(_) => {
-                    // Brief backoff on transient resource exhaustion (e.g. EMFILE/ENFILE).
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                    continue;
-                }
-            };
-            let _ = socket.set_nodelay(self.tcp_no_delay);
+            let socket = accept_next_socket(&listener, self.tcp_no_delay).await;
             let kernel_clone = Arc::clone(&self.kernel);
             let keep_alive_timeout = self.keep_alive_timeout;
 
@@ -89,7 +95,66 @@ impl Server {
     }
 }
 
-#[cfg(test)]
+async fn accept_next_socket(listener: &TcpListener, tcp_no_delay: bool) -> TcpStream {
+    loop {
+        match tokio::task::unconstrained(listener.accept()).await {
+            Ok((socket, _)) => {
+                let _ = socket.set_nodelay(tcp_no_delay);
+                return socket;
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => {
+                // Brief backoff on transient resource exhaustion (e.g. EMFILE/ENFILE).
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "tls")]
+async fn serve_tls_loop(
+    listener: TcpListener,
+    kernel: Arc<Kernel>,
+    tcp_no_delay: bool,
+    keep_alive_timeout: Duration,
+    tls_cfg: tls::TlsConfig,
+) -> Result<(), Box<dyn Error>> {
+    let acceptor = tls_cfg.acceptor();
+    let handshake_timeout = tls_cfg.handshake_timeout();
+
+    loop {
+        let socket = accept_next_socket(&listener, tcp_no_delay).await;
+        let acceptor = acceptor.clone();
+        let kernel = Arc::clone(&kernel);
+
+        tokio::spawn(async move {
+            let tls_stream = if handshake_timeout.is_zero() {
+                match acceptor.accept(socket).await {
+                    Ok(stream) => stream,
+                    Err(_) => return,
+                }
+            } else {
+                match tokio::time::timeout(handshake_timeout, acceptor.accept(socket)).await {
+                    Ok(Ok(stream)) => stream,
+                    Ok(Err(_)) | Err(_) => return,
+                }
+            };
+
+            serve_connection(tls_stream, kernel, keep_alive_timeout).await;
+        });
+    }
+}
+
+#[cfg(any(test, feature = "tls"))]
 async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     socket: S,
     kernel: Arc<Kernel>,

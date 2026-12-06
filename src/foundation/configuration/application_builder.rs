@@ -1,3 +1,5 @@
+#[cfg(feature = "tls")]
+use crate::http::{TlsConfig, TlsError};
 use crate::{
     console,
     foundation::{
@@ -8,6 +10,8 @@ use crate::{
     routing::Router,
     support::ServiceProvider,
 };
+#[cfg(feature = "tls")]
+use std::path::Path;
 use std::{any::type_name, sync::Arc, time::Duration};
 
 type MiddlewareCallback = Box<dyn FnOnce(&mut Middleware)>;
@@ -52,6 +56,40 @@ impl ApplicationBuilder {
     pub fn keep_alive_timeout(mut self, timeout: Duration) -> Self {
         self.app.set_keep_alive_timeout(timeout);
 
+        self
+    }
+
+    #[cfg(feature = "tls")]
+    /// Enable native TLS using PEM-encoded certificate and private key files.
+    pub fn with_tls(
+        mut self,
+        cert_path: impl AsRef<Path>,
+        key_path: impl AsRef<Path>,
+    ) -> Result<Self, TlsError> {
+        let config = TlsConfig::from_pem_files(cert_path, key_path)?;
+        self.app.set_tls_config(config);
+        Ok(self)
+    }
+
+    #[cfg(feature = "tls")]
+    /// Enable native TLS using in-memory PEM-encoded certificate and private key bytes.
+    pub fn with_tls_pem(mut self, cert_pem: &[u8], key_pem: &[u8]) -> Result<Self, TlsError> {
+        let config = TlsConfig::from_pem_bytes(cert_pem, key_pem)?;
+        self.app.set_tls_config(config);
+        Ok(self)
+    }
+
+    #[cfg(feature = "tls")]
+    /// Enable native TLS using a custom [`TlsConfig`] (or [`Arc<rustls::ServerConfig>`]).
+    pub fn with_tls_config(mut self, config: impl Into<TlsConfig>) -> Self {
+        self.app.set_tls_config(config.into());
+        self
+    }
+
+    #[cfg(feature = "tls")]
+    /// Set the TLS handshake timeout (`Duration::ZERO` disables it).
+    pub fn tls_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.app.set_tls_handshake_timeout(timeout);
         self
     }
 

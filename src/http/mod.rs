@@ -18,5 +18,7 @@ pub use method::{InvalidMethod, Method};
 pub use middleware::{BoxFuture, HandlerFn, Middleware, Next};
 pub use request::Request;
 pub use response::Response;
+#[cfg(feature = "tls")]
+pub use server::tls::{TlsConfig, TlsError, rustls};
 pub use status::{Status, StatusCode};
 pub use version::Version;
