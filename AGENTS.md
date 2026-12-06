@@ -67,6 +67,11 @@ tests/               # Integration tests verifying end-to-end subsystem behavior
 ### Concurrency & Hot-Path Performance
 - **Lock-Free Reads on Hot Paths**: Prefer `arc_swap::ArcSwap`, `dashmap::DashMap`, and `std::sync::OnceLock` for state read on every HTTP request or container resolution (see `Container` and `Router`).
 - Avoid holding standard `Mutex` or `RwLock` guards across `.await` points.
+- **Zero-Cost Disabled & Rare Paths**: Optional or configurable runtime features must not bloat per-connection task futures or touch shared runtime synchronization when disabled or inactive; prefer compile-time specialization or compact bitflags over unconditionally pinning timers or polling unused state.
+- **Prevent Synchronized Contention & Wakeup Storms**: Never schedule un-jittered per-connection timers, shared locks, or coordinated wakeups that fire on the same tick across all active connections; spread recurring deadlines and keep hot connection loops decoupled from global runtime locks.
+- **Protect Critical I/O Loops from Starvation**: Ensure latency-sensitive I/O loops (such as connection acceptors and response writers) are not throttled by undersized OS queue defaults, redundant `.await` suspend points, or cooperative-budget preemption mid-burst under heavy worker saturation.
+- **Validate Once & Minimize Per-Request Work**: Validate or classify untrusted data once at the ingress or mutation boundary and carry lightweight metadata/bitflags forward rather than re-scanning trusted framework-generated values on every read or write. Keep hot-path structs and async futures compact, and minimize per-request heap allocations, `Box::pin` nesting, and cross-thread atomic refcount churn.
+- **Guard Tail Latency (`p99`) Under Saturation**: Near CPU saturation, small per-request CPU regressions, allocator contention, or avoidable connection resets compound into severe queueing and retry latency tails. Evaluate hot-path changes for allocation count, task state size, scheduler fairness, and `p99` stability—not just functional correctness or microbenchmark averages.
 
 ### Error Handling
 - **No Unchecked Panics in Library Runtime Paths**: Avoid `.unwrap()` and `.expect()` in request handling, database queries, routing dispatch, and container resolution.
