@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.20.0](https://github.com/ruvel-rs/framework/compare/ruvel-v0.19.2...ruvel-v0.20.0) (2026-12-06)
+
+
+### Features
+
+* **http:** add optional native TLS support behind the tls feature ([d4b1238](https://github.com/ruvel-rs/framework/commit/d4b1238b3498cb6a80f0465331589de501c57f29))
+
 ## [0.19.2](https://github.com/ruvel-rs/framework/compare/ruvel-v0.19.1...ruvel-v0.19.2) (2026-12-06)
 
 
