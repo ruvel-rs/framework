@@ -92,21 +92,7 @@ impl Request {
         let mut headers = Headers::with_capacity(raw.header_count());
         let mut seen_singletons: u32 = 0;
         for (name_bytes, value_bytes) in raw.headers() {
-            let (name, kind) = intern_header_name(name_bytes);
-            let value = intern_common_header_value(value_bytes)?;
-            let bit = match kind {
-                HeaderKind::Multi => 0,
-                HeaderKind::Single(bit) => bit,
-                HeaderKind::Unknown => Headers::singleton_bit(&name),
-            };
-            if bit == 0 {
-                headers.push_direct(name, value);
-            } else if (seen_singletons & bit) == 0 {
-                seen_singletons |= bit;
-                headers.push_direct(name, value);
-            } else {
-                headers.insert(name, value);
-            }
+            Self::push_wire_header(&mut headers, &mut seen_singletons, name_bytes, value_bytes)?;
         }
         // RFC 9112 §3.2.2: authority from an `absolute-form` target takes precedence over `Host`.
         if raw.target_form() == h1::TargetForm::Absolute
@@ -125,6 +111,33 @@ impl Request {
             body: Vec::new(),
             params: Params::new(),
         })
+    }
+
+    /// Push a validated ASCII wire header name and UTF-8 value into `headers`, interning common
+    /// names/values and applying singleton overwrite rules without scanning on the first occurrence.
+    #[inline]
+    pub(crate) fn push_wire_header(
+        headers: &mut Headers,
+        seen_singletons: &mut u32,
+        name_bytes: &[u8],
+        value_bytes: &[u8],
+    ) -> Result<(), Status> {
+        let (name, kind) = intern_header_name(name_bytes);
+        let value = intern_common_header_value(value_bytes)?;
+        let bit = match kind {
+            HeaderKind::Multi => 0,
+            HeaderKind::Single(bit) => bit,
+            HeaderKind::Unknown => Headers::singleton_bit(&name),
+        };
+        if bit == 0 {
+            headers.push_direct(name, value);
+        } else if (*seen_singletons & bit) == 0 {
+            *seen_singletons |= bit;
+            headers.push_direct(name, value);
+        } else {
+            headers.insert(name, value);
+        }
+        Ok(())
     }
 
     /// Retrieve a header value by key (case-insensitive).

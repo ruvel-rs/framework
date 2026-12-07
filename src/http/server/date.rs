@@ -28,6 +28,8 @@ static ACTIVE_TICKERS: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
     static TL_DATE: Cell<(u64, DateHeaderLine)> =
         const { Cell::new((u64::MAX, *b"Date: Thu, 01 Jan 1970 00:00:00 GMT\r\n")) };
+    #[cfg(feature = "http2")]
+    static TL_H2_DATE: Cell<(u64, u8, [u8; 36])> = const { Cell::new((u64::MAX, 0, [0u8; 36])) };
 }
 
 /// RAII guard for the background clock task spawned by `Application::serve`.
@@ -113,6 +115,30 @@ pub(crate) fn with_current_date_header<R>(f: impl FnOnce(&DateHeaderLine) -> R) 
         }
         f(&line)
     })
+}
+
+/// Append the pre-HPACK-encoded `date` response header field into `dst`, refreshing the
+/// thread-local Huffman-encoded bytes at most once per second per worker thread.
+#[cfg(feature = "http2")]
+#[inline]
+pub(crate) fn write_current_h2_date_header(dst: &mut Vec<u8>) {
+    let secs = cached_secs().unwrap_or_else(unix_timestamp_secs);
+    TL_H2_DATE.with(|cell| {
+        let (cached, mut len, mut buf) = cell.get();
+        if cached != secs {
+            let line = format_date_header(secs);
+            let mut tmp = Vec::with_capacity(32);
+            crate::http::parser::h2::HpackEncoder::new().encode_header(
+                &mut tmp,
+                b"date",
+                &line[6..35],
+            );
+            len = tmp.len().min(buf.len()) as u8;
+            buf[..usize::from(len)].copy_from_slice(&tmp[..usize::from(len)]);
+            cell.set((secs, len, buf));
+        }
+        dst.extend_from_slice(&buf[..usize::from(len)]);
+    });
 }
 
 #[inline]
