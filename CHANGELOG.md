@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.22.0](https://github.com/ruvel-rs/framework/compare/ruvel-v0.21.0...ruvel-v0.22.0) (2026-12-07)
+
+
+### Features
+
+* **http:** add dual-protocol HTTP/2 server driver with ALPN and h2c ([96bb3ba](https://github.com/ruvel-rs/framework/commit/96bb3bab2e500b90ec188c2985b6c14a3a1e001c))
+* **http:** add sans-IO HTTP/2 frame codec and HPACK behind http2 feature ([6024cc4](https://github.com/ruvel-rs/framework/commit/6024cc416292cb793a9275ebb92e53abfe828776))
+
 ## [0.21.0](https://github.com/ruvel-rs/framework/compare/ruvel-v0.20.0...ruvel-v0.21.0) (2026-12-06)
 
 
