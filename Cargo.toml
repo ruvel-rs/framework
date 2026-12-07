@@ -12,6 +12,7 @@ license = "MIT OR Apache-2.0"
 [features]
 default = []
 tls = ["dep:tokio-rustls", "dep:rustls-pki-types"]
+http2 = ["tokio/sync"]
 db = ["dep:sqlx"]
 db-sqlite = ["db", "sqlx/sqlite"]
 db-mysql = ["db", "sqlx/mysql"]

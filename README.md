@@ -189,6 +189,7 @@ Register resources fluently via `router.resource("articles", ArticleController)`
 - **`Responsable`.** Route handlers can return `&'static str`, `String`, `Cow<str>`, `Box<str>`, `Vec<u8>`, `&'static [u8]`, `Response`, `()`, `(Status, T)`, or `(u16, T)` (falling back to `500` for unmapped codes). Strings become `200 OK` with `Content-Type: text/html; charset=utf-8`.
 - **Responses.** `Response::ok`, `created`, `no_content`, `bad_request`, `not_found`, and `not_implemented`, plus `.text()`, `.json()`, `.html()`, and `.header()`. Numeric constants such as `Response::HTTP_OK` are available. `Status` covers standard RFC codes, with `code()` and `message()`. Non-`1xx` responses (including early parser errors) automatically emit an RFC 9110 IMF-fixdate `Date` header backed by a lock-free monotonic cached clock unless a `Date` header is already set. `1xx`/`204`/`205`/`304` omit default `Content-Type` and obey RFC framing rules, user `Transfer-Encoding` headers are stripped, and CRLF-injecting headers are dropped.
 - **Headers.** `Headers` looks up names without regard to case, preserves original casing, and iterates without heap allocations.
+- **HTTP/2 (optional).** Enabling Cargo feature `http2` adds a zero-dependency HTTP/2 frame codec, HPACK (static/dynamic tables + canonical Huffman), stream multiplexing, and connection/stream flow control (`http::parser::h2` + `http::server::h2`) so a single `Application::serve(listener)` serves HTTP/1.0, HTTP/1.1, and HTTP/2 on the same port via TLS ALPN (`h2` / `http/1.1` when `tls` is also enabled), cleartext prior-knowledge `h2c` preface detection, and HTTP/1.1 `Upgrade: h2c` (`101 Switching Protocols`). Reuses `RV_MAX_REQUEST_HEADERS`, `RV_REQUEST_LINE_SIZE`, `RV_REQUEST_HEADER_SIZE`, and `RV_MAX_REQUEST_BODY_SIZE`, plus `RV_H2_MAX_CONCURRENT_STREAMS` (default `128`). Server push is intentionally omitted per RFC 9113.
 - **Database & Eloquent (optional).** `sqlx` is opt-in and gated behind Cargo features: `db` enables `sqlx` and `ruvel::database` (`DatabaseManager`, `DatabaseServiceProvider`, `QueryBuilder`, `Model`), `db-sqlite` enables `db` + `sqlx/sqlite`, `db-mysql` enables `db` + `sqlx/mysql` (also used for MariaDB), and `db-postgres` enables `db` + `sqlx/postgres` (PostgreSQL driver integration in `ruvel::database` is not implemented yet).
 
 ```rust
@@ -240,7 +241,6 @@ Not started:
 - Injecting container services into closures or controller methods, and a request-scoped container
 - A parsed query map, multipart bodies, and file uploads
 - Redirect and cookie helpers
-- HTTP/2
 - An Artisan-style CLI, queues, mail, cache, and notifications
 
 ---
@@ -268,10 +268,10 @@ src/
 │   ├── kernel.rs            # HTTP Kernel
 │   ├── method.rs            # HTTP Method enum
 │   ├── middleware.rs        # Middleware trait, BoxFuture, HandlerFn, and Next
-│   ├── parser/              # Pure HTTP/1.x SIMD/SWAR wire parser & framer (syntax, h1::{Conn, Head, Dechunker})
+│   ├── parser/              # Pure HTTP/1.x SIMD/SWAR wire parser & framer (`h1`) and optional zero-dependency HTTP/2 + HPACK codec (`h2`, `http2` feature)
 │   ├── request.rs           # Request struct, capture, and typed input helpers
 │   ├── response.rs          # Response builder and RFC serializer
-│   ├── server/              # Native HTTP/1.x TCP Server, policy validation, buffered/vectored I/O, idle timeout, cached Date clock, optional TLS (`tls` feature)
+│   ├── server/              # Native HTTP/1.x & optional HTTP/2 (`http2` feature) TCP Server, policy validation, buffered/vectored I/O, idle timeout, cached Date clock, optional TLS (`tls` feature)
 │   ├── status.rs            # Status enum
 │   └── version.rs           # HTTP Version enum
 ├── pipeline/                # Generic onion Pipeline

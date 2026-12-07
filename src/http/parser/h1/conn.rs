@@ -100,6 +100,20 @@ impl Conn {
         self.buf.len()
     }
 
+    /// Unconsumed bytes currently buffered in this connection (`&buf[pos..filled]`).
+    #[inline]
+    pub fn buffered(&self) -> &[u8] {
+        &self.buf[self.pos..self.filled]
+    }
+
+    /// Consume this HTTP/1.x connection and return its underlying `(buf, pos, filled)` storage
+    /// for zero-copy handoff into an HTTP/2 [`crate::http::parser::h2::FrameReader`].
+    #[cfg(feature = "http2")]
+    #[inline]
+    pub(crate) fn into_buffered_parts(self) -> (Vec<u8>, usize, usize) {
+        (self.buf, self.pos, self.filled)
+    }
+
     /// Atomically returns and clears whether an interim `100 Continue` response should be emitted
     /// before reading the request body.
     #[inline]

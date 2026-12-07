@@ -181,6 +181,40 @@ impl IdleTracker {
             self.timeout.saturating_sub(elapsed)
         }
     }
+
+    /// Lazily arm and poll the reusable idle timeout timer while a connection is idle.
+    /// Returns `Poll::Ready(())` when the connection has remained idle for `self.timeout`.
+    #[cfg(feature = "http2")]
+    #[inline]
+    pub(super) fn poll_idle(
+        &mut self,
+        mut idle_sleep: Pin<&mut Option<tokio::time::Sleep>>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<()> {
+        if self.timeout.is_zero() {
+            return Poll::Pending;
+        }
+        if idle_sleep.as_ref().is_none() {
+            idle_sleep
+                .as_mut()
+                .set(Some(tokio::time::sleep(self.timeout + self.initial_jitter)));
+            self.activity_seen = false;
+        }
+        while let Some(mut sleep) = idle_sleep.as_mut().as_pin_mut() {
+            match Future::poll(sleep.as_mut(), cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(()) => {
+                    let remaining = self.remaining_after_fire();
+                    if remaining.is_zero() {
+                        return Poll::Ready(());
+                    }
+                    sleep.reset(tokio::time::Instant::now() + remaining);
+                    self.activity_seen = false;
+                }
+            }
+        }
+        Poll::Pending
+    }
 }
 
 #[inline]

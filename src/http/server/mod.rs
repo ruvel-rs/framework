@@ -1,6 +1,8 @@
 //! Native Tokio HTTP/1.x TCP server, connection driver, policy validator, and cached clock.
 
 pub(crate) mod date;
+#[cfg(feature = "http2")]
+mod h2;
 mod idle;
 mod io;
 #[cfg(feature = "tls")]
@@ -83,12 +85,16 @@ impl Server {
                     socket,
                     kernel_clone,
                     Duration::ZERO,
+                    #[cfg(feature = "http2")]
+                    true,
                 ));
             } else {
                 tokio::spawn(serve_connection_with::<WithIdleTimeout, _>(
                     socket,
                     kernel_clone,
                     keep_alive_timeout,
+                    #[cfg(feature = "http2")]
+                    true,
                 ));
             }
         }
@@ -149,6 +155,19 @@ async fn serve_tls_loop(
                 }
             };
 
+            #[cfg(feature = "http2")]
+            if tls_stream.get_ref().1.alpn_protocol() == Some(b"h2") {
+                h2::serve_h2(
+                    tls_stream,
+                    kernel,
+                    keep_alive_timeout,
+                    crate::http::parser::h2::FrameReader::new(),
+                    None,
+                )
+                .await;
+                return;
+            }
+
             serve_connection(tls_stream, kernel, keep_alive_timeout).await;
         });
     }
@@ -161,115 +180,259 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     keep_alive_timeout: Duration,
 ) {
     if keep_alive_timeout.is_zero() {
-        serve_connection_with::<NoTimeout, _>(socket, kernel, Duration::ZERO).await;
+        serve_connection_with::<NoTimeout, _>(
+            socket,
+            kernel,
+            Duration::ZERO,
+            #[cfg(feature = "http2")]
+            false,
+        )
+        .await;
     } else {
-        serve_connection_with::<WithIdleTimeout, _>(socket, kernel, keep_alive_timeout).await;
+        serve_connection_with::<WithIdleTimeout, _>(
+            socket,
+            kernel,
+            keep_alive_timeout,
+            #[cfg(feature = "http2")]
+            false,
+        )
+        .await;
     }
+}
+
+#[cfg(feature = "http2")]
+const HTTP_101_SWITCHING_H2C: &[u8] =
+    b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n";
+
+#[cfg(feature = "http2")]
+fn try_extract_h2c_upgrade(req: &mut Request) -> Option<crate::http::parser::h2::Settings> {
+    let mut has_h2c = false;
+    for val in req.headers.get_all("Upgrade") {
+        if val
+            .split(',')
+            .any(|tok| tok.trim().eq_ignore_ascii_case("h2c"))
+        {
+            has_h2c = true;
+            break;
+        }
+    }
+    if !has_h2c {
+        return None;
+    }
+
+    let mut conn_has_upgrade = false;
+    let mut conn_has_h2_settings = false;
+    for val in req.headers.get_all("Connection") {
+        for tok in val.split(',') {
+            let trimmed = tok.trim();
+            if trimmed.eq_ignore_ascii_case("upgrade") {
+                conn_has_upgrade = true;
+            } else if trimmed.eq_ignore_ascii_case("http2-settings") {
+                conn_has_h2_settings = true;
+            }
+        }
+    }
+    if !conn_has_upgrade || !conn_has_h2_settings {
+        return None;
+    }
+
+    let decoded = {
+        let mut settings_iter = req.headers.get_all("HTTP2-Settings");
+        let raw_settings = settings_iter.next()?.trim();
+        if settings_iter.next().is_some() {
+            return None;
+        }
+        crate::http::parser::h2::decode_base64url(raw_settings.as_bytes())?
+    };
+    let mut peer_settings = crate::http::parser::h2::Settings::new();
+    peer_settings.decode_and_apply(&decoded).ok()?;
+
+    req.headers.remove("Upgrade");
+    req.headers.remove("HTTP2-Settings");
+    req.headers.remove("Connection");
+    req.version = Version::Http2;
+    Some(peer_settings)
 }
 
 async fn serve_connection_with<P: IdlePolicy, S: AsyncRead + AsyncWrite + Unpin>(
     mut socket: S,
     kernel: Arc<Kernel>,
     keep_alive_timeout: Duration,
+    #[cfg(feature = "http2")] allow_h2c: bool,
 ) {
     let mut conn = h1::Conn::new();
     let mut response_buffer = vec![0u8; RESPONSE_BUFFER_SIZE];
     let mut resp_len = 0usize;
     let mut idle = P::new_tracker(keep_alive_timeout);
     let mut idle_sleep = std::pin::pin!(P::new_sleep_slot());
+    #[cfg(feature = "http2")]
+    let mut sniff_h2c = allow_h2c;
 
     'connection: loop {
         let mut close_connection = false;
         let mut handled_any = false;
 
-        // Drain every complete request already buffered in `conn` (pipelining).
-        loop {
-            let frame = match conn.try_next_request_with::<ServerPolicy>() {
-                Ok(Some(frame)) => frame,
-                Ok(None) => break,
-                Err(status) => {
-                    let allow =
-                        (status == Status::MethodNotAllowed).then_some(SUPPORTED_METHODS_ALLOW);
-                    write_error_and_close(&mut socket, &response_buffer, resp_len, status, allow)
-                        .await;
-                    break 'connection;
+        #[cfg(feature = "http2")]
+        let skip_h1_drain = if sniff_h2c {
+            let buf = conn.buffered();
+            if buf.len() >= crate::http::parser::h2::PREFACE.len() {
+                if &buf[..crate::http::parser::h2::PREFACE.len()]
+                    == crate::http::parser::h2::PREFACE
+                {
+                    let (raw_buf, pos, filled) = conn.into_buffered_parts();
+                    drop(response_buffer);
+                    let reader =
+                        crate::http::parser::h2::FrameReader::from_parts(raw_buf, pos, filled);
+                    h2::serve_h2(socket, kernel, keep_alive_timeout, reader, None).await;
+                    return;
                 }
-            };
+                sniff_h2c = false;
+                false
+            } else if crate::http::parser::h2::PREFACE.starts_with(buf) {
+                true
+            } else {
+                sniff_h2c = false;
+                false
+            }
+        } else {
+            false
+        };
+        #[cfg(not(feature = "http2"))]
+        let skip_h1_drain = false;
 
-            let (req, is_head, keep_alive, is_http10) = {
-                let raw = conn.request(frame);
-                let is_head = raw.method() == Some(Method::Head);
-                let keep_alive = raw.keep_alive();
-                match Request::from_h1(raw) {
-                    Ok(req) => {
-                        let is_http10 = req.version == Version::Http1_0;
-                        (req, is_head, keep_alive, is_http10)
-                    }
+        // Drain every complete request already buffered in `conn` (pipelining).
+        if !skip_h1_drain {
+            loop {
+                let frame = match conn.try_next_request_with::<ServerPolicy>() {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => break,
                     Err(status) => {
+                        let allow =
+                            (status == Status::MethodNotAllowed).then_some(SUPPORTED_METHODS_ALLOW);
                         write_error_and_close(
                             &mut socket,
                             &response_buffer,
                             resp_len,
                             status,
-                            None,
+                            allow,
                         )
                         .await;
                         break 'connection;
                     }
-                }
-            };
-            conn.consume(frame);
-            handled_any = true;
+                };
 
-            let req_wants_close = !keep_alive;
-
-            // Hybrid flush-on-Pending dispatch:
-            // If prior pipelined responses are buffered, probe the future once with the real
-            // task waker. Keep batching on Poll::Ready; flush buffered bytes immediately on
-            // Poll::Pending so a slow request cannot stall already-finished responses.
-            let mut fut = kernel.handle(req);
-            let mut response = if resp_len > 0 {
-                match poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await {
-                    Poll::Ready(resp) => resp,
-                    Poll::Pending => {
-                        if !flush_response_buffer(&mut socket, &response_buffer, &mut resp_len)
-                            .await
-                        {
+                #[cfg_attr(not(feature = "http2"), allow(unused_mut))]
+                let (mut req, is_head, keep_alive, is_http10) = {
+                    let raw = conn.request(frame);
+                    let is_head = raw.method() == Some(Method::Head);
+                    let keep_alive = raw.keep_alive();
+                    match Request::from_h1(raw) {
+                        Ok(req) => {
+                            let is_http10 = req.version == Version::Http1_0;
+                            (req, is_head, keep_alive, is_http10)
+                        }
+                        Err(status) => {
+                            write_error_and_close(
+                                &mut socket,
+                                &response_buffer,
+                                resp_len,
+                                status,
+                                None,
+                            )
+                            .await;
                             break 'connection;
                         }
-                        fut.await
                     }
+                };
+                conn.consume(frame);
+                handled_any = true;
+                #[cfg(feature = "http2")]
+                {
+                    sniff_h2c = false;
                 }
-            } else {
-                fut.await
-            };
 
-            let (res_wants_close, res_has_keep_alive) = if response.headers.has_connection() {
-                inspect_connection_tokens(response.headers.get_all("Connection"))
-            } else {
-                (false, false)
-            };
-            if req_wants_close && !res_wants_close {
-                response.headers.insert_trusted("Connection", "close");
-            } else if is_http10 && keep_alive && !res_wants_close && !res_has_keep_alive {
-                response.headers.insert_trusted("Connection", "keep-alive");
-            }
+                #[cfg(feature = "http2")]
+                if allow_h2c
+                    && !is_http10
+                    && req.body.is_empty()
+                    && req.headers.has_connection()
+                    && let Some(peer_settings) = try_extract_h2c_upgrade(&mut req)
+                {
+                    if !flush_response_buffer(&mut socket, &response_buffer, &mut resp_len).await {
+                        break 'connection;
+                    }
+                    if !write_all_and_flush(&mut socket, HTTP_101_SWITCHING_H2C).await {
+                        break 'connection;
+                    }
+                    let (raw_buf, pos, filled) = conn.into_buffered_parts();
+                    drop(response_buffer);
+                    let reader =
+                        crate::http::parser::h2::FrameReader::from_parts(raw_buf, pos, filled);
+                    h2::serve_h2(
+                        socket,
+                        kernel,
+                        keep_alive_timeout,
+                        reader,
+                        Some(h2::H2Upgrade {
+                            request: req,
+                            is_head,
+                            peer_settings,
+                        }),
+                    )
+                    .await;
+                    return;
+                }
 
-            if !write_response_buffered(
-                &mut socket,
-                &mut response_buffer,
-                &mut resp_len,
-                &response,
-                is_head,
-            )
-            .await
-            {
-                break 'connection;
-            }
+                let req_wants_close = !keep_alive;
 
-            if req_wants_close || res_wants_close {
-                close_connection = true;
-                break;
+                // Hybrid flush-on-Pending dispatch:
+                // If prior pipelined responses are buffered, probe the future once with the real
+                // task waker. Keep batching on Poll::Ready; flush buffered bytes immediately on
+                // Poll::Pending so a slow request cannot stall already-finished responses.
+                let mut fut = kernel.handle(req);
+                let mut response = if resp_len > 0 {
+                    match poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await {
+                        Poll::Ready(resp) => resp,
+                        Poll::Pending => {
+                            if !flush_response_buffer(&mut socket, &response_buffer, &mut resp_len)
+                                .await
+                            {
+                                break 'connection;
+                            }
+                            fut.await
+                        }
+                    }
+                } else {
+                    fut.await
+                };
+
+                let (res_wants_close, res_has_keep_alive) = if response.headers.has_connection() {
+                    inspect_connection_tokens(response.headers.get_all("Connection"))
+                } else {
+                    (false, false)
+                };
+                if req_wants_close && !res_wants_close {
+                    response.headers.insert_trusted("Connection", "close");
+                } else if is_http10 && keep_alive && !res_wants_close && !res_has_keep_alive {
+                    response.headers.insert_trusted("Connection", "keep-alive");
+                }
+
+                if !write_response_buffered(
+                    &mut socket,
+                    &mut response_buffer,
+                    &mut resp_len,
+                    &response,
+                    is_head,
+                )
+                .await
+                {
+                    break 'connection;
+                }
+
+                if req_wants_close || res_wants_close {
+                    close_connection = true;
+                    break;
+                }
             }
         }
 

@@ -142,3 +142,16 @@ pub const TLS_HANDSHAKE_TIMEOUT_SECS: usize = match option_env!("RV_TLS_HANDSHAK
     },
     None => RV_TLS_HANDSHAKE_TIMEOUT_SECS,
 };
+
+const RV_H2_MAX_CONCURRENT_STREAMS: usize = 128;
+/// Maximum number of concurrent active HTTP/2 streams permitted per connection
+/// (`SETTINGS_MAX_CONCURRENT_STREAMS`).
+///
+/// Configured at compile time via `RV_H2_MAX_CONCURRENT_STREAMS` (fallback: `128`).
+pub const H2_MAX_CONCURRENT_STREAMS: u32 = const_min(
+    parse_env_usize(
+        option_env!("RV_H2_MAX_CONCURRENT_STREAMS"),
+        RV_H2_MAX_CONCURRENT_STREAMS,
+    ),
+    u32::MAX as usize,
+) as u32;

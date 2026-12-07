@@ -58,6 +58,12 @@ impl Kernel {
     pub fn handle<'a>(&'a self, req: Request) -> BoxFuture<'a, Response> {
         self.router.load().dispatch(req)
     }
+
+    #[cfg(feature = "http2")]
+    #[inline]
+    pub(crate) fn handle_static(&self, req: Request) -> BoxFuture<'static, Response> {
+        self.router.load().dispatch(req)
+    }
 }
 
 impl Default for Kernel {

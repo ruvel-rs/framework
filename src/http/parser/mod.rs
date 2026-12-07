@@ -3,6 +3,8 @@ mod status;
 pub(crate) mod syntax;
 
 pub mod h1;
+#[cfg(feature = "http2")]
+pub mod h2;
 
 pub use error::Error;
 pub use h1::{Body, Conn, Frame, Head, ParsedMethod, Span, TargetForm, WireVersion};

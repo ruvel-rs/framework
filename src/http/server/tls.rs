@@ -74,7 +74,8 @@ impl From<Arc<ServerConfig>> for TlsConfig {
 impl TlsConfig {
     /// Load a PEM-encoded certificate chain and private key from files on disk.
     ///
-    /// Uses `ring` as the crypto provider and advertises `http/1.1` via ALPN.
+    /// Uses `ring` as the crypto provider and advertises `http/1.1` (plus `h2` when Cargo feature
+    /// `http2` is enabled) via ALPN.
     pub fn from_pem_files(
         cert_path: impl AsRef<Path>,
         key_path: impl AsRef<Path>,
@@ -86,8 +87,8 @@ impl TlsConfig {
 
     /// Parse a PEM-encoded certificate chain and private key from in-memory slices.
     ///
-    /// Supports PKCS#8, PKCS#1 (RSA), and SEC1 (EC) private keys, uses `ring`, and
-    /// advertises `http/1.1` via ALPN.
+    /// Supports PKCS#8, PKCS#1 (RSA), and SEC1 (EC) private keys, uses `ring`, and advertises
+    /// `http/1.1` (plus `h2` when Cargo feature `http2` is enabled) via ALPN.
     pub fn from_pem_bytes(cert_pem: &[u8], key_pem: &[u8]) -> Result<Self, TlsError> {
         let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
             .collect::<Result<Vec<_>, _>>()
@@ -109,7 +110,14 @@ impl TlsConfig {
             .with_no_client_auth()
             .with_single_cert(certs, key)
             .map_err(|err| TlsError::Config(err.to_string()))?;
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        #[cfg(feature = "http2")]
+        {
+            config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        }
+        #[cfg(not(feature = "http2"))]
+        {
+            config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        }
 
         Ok(Self::from_server_config(Arc::new(config)))
     }
